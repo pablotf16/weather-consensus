@@ -37,3 +37,16 @@ variable "tenant_map" {
     error_message = "Configure tenant_map with at least one authorized IAM user or role before deploying to AWS."
   }
 }
+
+variable "weatherapi_api_key" {
+  description = "API key for WeatherAPI when weather_adapter = providers"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "metno_user_agent" {
+  description = "Identifying User-Agent header required by MET Norway API"
+  type        = string
+  default     = "WeatherConsensus/1.0 (https://github.com/pablotf16/weather-consensus)"
+}

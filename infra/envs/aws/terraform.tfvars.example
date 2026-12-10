@@ -7,5 +7,7 @@ tenant_map = {
   "arn:aws:iam::123456789012:role/team/WeatherClient" = "empresa-demo"
 }
 
-# Las APIs meteorológicas reales todavía están pendientes de integración.
-weather_adapter = "fixture"
+# Para pruebas offline usa "fixture"; para las 3 APIs reales usa "providers".
+weather_adapter    = "fixture"
+weatherapi_api_key = ""
+metno_user_agent   = "WeatherConsensus/1.0 (contacto@ejemplo.com)"

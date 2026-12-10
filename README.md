@@ -90,6 +90,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 ### 3. Desplegar infraestructura local con Terraform
+Para consultar los proveedores reales desde MiniStack, copia `infra/envs/local/terraform.tfvars.example` a `infra/envs/local/terraform.tfvars`, selecciona `weather_adapter = "providers"` y configura `weatherapi_api_key` y `metno_user_agent`. La clave se pasa al módulo como variable sensible; no compartas el archivo de variables, el estado ni los planes de Terraform. El modo `fixture` permite ejecutar las pruebas sin clave ni consultas externas.
+
 ```bash
 terraform -chdir=infra fmt -check -recursive
 terraform -chdir=infra/envs/local init
@@ -164,9 +166,11 @@ Elige una hora cubierta por las fuentes configuradas. Este modo omite los contro
 | `ENVIRONMENT` | Ambas | Entorno de despliegue (`local` o `aws`) | Inyectado por Terraform |
 | `TENANT_MAP_JSON` | Ambas | Asociación explícita de ARN IAM a empresa | Inyectado desde `tenant_map` |
 | `ALLOW_TENANT_HEADER` | Ambas | Alternativa por header, efectiva solo en local | `true` local / `false` AWS |
-| `WEATHER_ADAPTER` | Consulta | Modo de fuentes (`fixture` o `live`) | `fixture` |
+| `WEATHER_ADAPTER` | Consulta | Modo de fuentes (`fixture`, `live` o `providers`) | `fixture` |
 | `FAIL_SOURCES` | Consulta | Fuentes a fallar en modo `fixture` | `""` |
 | `SOURCE_TIMEOUT_SECONDS` | Consulta | Presupuesto global para esperar las tres fuentes, sin incluir persistencia | `2.0` |
+| `METNO_USER_AGENT` | Consulta | Header `User-Agent` obligatorio para MET Norway | `WeatherConsensus/1.0 (...)` |
+| `WEATHERAPI_API_KEY` | Consulta | Clave API de WeatherAPI (`sensitive` en Terraform) | `""` |
 
 ## Outputs de Terraform
 

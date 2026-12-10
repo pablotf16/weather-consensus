@@ -31,4 +31,6 @@ module "backend" {
   lambda_aws_endpoint_url = var.lambda_aws_endpoint_url
   tenant_map              = var.tenant_map
   allow_tenant_header     = var.allow_tenant_header
+  weatherapi_api_key      = var.weatherapi_api_key
+  metno_user_agent        = var.metno_user_agent
 }

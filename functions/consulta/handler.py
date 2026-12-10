@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import math
@@ -23,6 +24,8 @@ import re
 import statistics
 import time
 from typing import Any
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -43,6 +46,9 @@ DEFAULT_LAT = -33.4489
 DEFAULT_LON = -70.6693
 MIN_TEMP_C = -90.0
 MAX_TEMP_C = 65.0
+METNO_USER_AGENT_DEFAULT = "WeatherConsensus/1.0 (https://github.com/pablotf16/weather-consensus)"
+METNO_DEFAULT_CACHE_TTL_SECONDS = 1800
+METNO_CACHE_IO_TIMEOUT_SECONDS = 0.1
 
 
 class TenantAuthorizationError(Exception):
@@ -53,7 +59,7 @@ class TenantConfigError(Exception):
     """Raised when TENANT_MAP_JSON configuration is invalid."""
 
 
-def _build_aws_client(service_name: str) -> Any:
+def _build_aws_client(service_name: str, *, timeout_seconds: float | None = None) -> Any:
     """Create a boto3 client with optional local MiniStack endpoint and path-style S3."""
     import boto3
     from botocore.config import Config
@@ -65,6 +71,13 @@ def _build_aws_client(service_name: str) -> Any:
         kwargs["endpoint_url"] = endpoint_url
     if service_name == "s3" and endpoint_url:
         kwargs["config"] = Config(s3={"addressing_style": "path"})
+    if timeout_seconds is not None:
+        config = kwargs.get("config", Config())
+        kwargs["config"] = config.merge(Config(
+            connect_timeout=timeout_seconds,
+            read_timeout=timeout_seconds,
+            retries={"total_max_attempts": 1},
+        ))
     return boto3.client(service_name, **kwargs)
 
 
@@ -398,12 +411,274 @@ def _fetch_live_source(
     }
 
 
+def _parse_http_cache_expiry(headers: Any, now_epoch: int) -> int:
+    """Honor explicit freshness, including immediately stale responses."""
+    if headers is None:
+        return now_epoch + METNO_DEFAULT_CACHE_TTL_SECONDS
+    cache_control = str(headers.get("Cache-Control") or "")
+    match = re.search(r'(?:^|,)\s*max-age\s*=\s*"?(\d+)"?', cache_control, re.IGNORECASE)
+    if match:
+        try:
+            age = max(0, int(headers.get("Age") or "0"))
+        except (ValueError, TypeError):
+            age = 0
+        return now_epoch + max(0, int(match.group(1)) - age)
+    expires_raw = headers.get("Expires")
+    if expires_raw:
+        try:
+            dt = parsedate_to_datetime(str(expires_raw))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+        except (ValueError, TypeError, OverflowError):
+            return now_epoch
+    return now_epoch + METNO_DEFAULT_CACHE_TTL_SECONDS
+
+
+def _fetch_open_meteo(
+    lat: float,
+    lon: float,
+    deadline: float,
+    target_hour_utc: str,
+) -> dict[str, Any]:
+    """Query Open-Meteo GFS forecast for the requested coordinates and UTC hour."""
+    base_url = os.environ.get(
+        "OPEN_METEO_URL", "https://api.open-meteo.com/v1/forecast"
+    ).strip()
+    query = urllib.parse.urlencode(
+        {
+            "latitude": f"{lat:.4f}",
+            "longitude": f"{lon:.4f}",
+            "hourly": "temperature_2m",
+            "models": "gfs_seamless",
+            "timezone": "GMT",
+            "forecast_days": 3,
+        }
+    )
+    remaining = max(0.05, deadline - time.monotonic())
+    req = urllib.request.Request(
+        f"{base_url}?{query}",
+        headers={"Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=remaining) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    retrieved_at_utc = datetime.now(timezone.utc).isoformat()
+    temp = _extract_temperature_for_hour(data, "source_1", target_hour_utc)
+    return {
+        "source": "source_1",
+        "provider": "open_meteo_gfs",
+        "temperature_c": temp,
+        "retrieved_at_utc": retrieved_at_utc,
+        "issued_at_utc": None,
+    }
+
+
+def _fetch_met_norway(
+    lat: float,
+    lon: float,
+    deadline: float,
+    target_hour_utc: str,
+    table_name: str,
+) -> dict[str, Any]:
+    """Query MET Norway Locationforecast 2.0 with DynamoDB Expires/If-Modified-Since cache."""
+    cache_pk = f"CACHE#metno#{lat:.4f}#{lon:.4f}"
+    cache_sk = "FORECAST"
+    now_epoch = int(time.time())
+    ddb_client = None
+    cached_item: dict[str, Any] = {}
+
+    if table_name:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("MET Norway source deadline exceeded")
+            ddb_client = _build_aws_client(
+                "dynamodb", timeout_seconds=min(METNO_CACHE_IO_TIMEOUT_SECONDS, remaining / 2),
+            )
+            res = ddb_client.get_item(
+                TableName=table_name,
+                Key={"PK": {"S": cache_pk}, "SK": {"S": cache_sk}},
+                ConsistentRead=True,
+            )
+            cached_item = res.get("Item") or {}
+        except Exception as exc:
+            logger.warning("MET Norway cache read failed: %s", exc)
+            cached_item = {}
+
+    cached_expires = int(cached_item.get("expires_at_epoch", {}).get("N", "0"))
+    cached_hourly_raw = cached_item.get("hourly_temps_json", {}).get("S", "")
+    cached_issued = cached_item.get("issued_at_utc", {}).get("S") or None
+    cached_last_mod = cached_item.get("last_modified", {}).get("S") or ""
+    cached_etag = cached_item.get("etag", {}).get("S") or ""
+
+    if cached_hourly_raw and cached_expires > now_epoch:
+        hourly_map = json.loads(cached_hourly_raw)
+        temp = _extract_temperature_for_hour(
+            {"hourly_temperatures_c": hourly_map}, "source_2", target_hour_utc
+        )
+        return {
+            "source": "source_2",
+            "provider": "met_norway",
+            "temperature_c": temp,
+            "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
+            "issued_at_utc": cached_issued,
+            "cache_hit": True,
+        }
+
+    base_url = os.environ.get(
+        "METNO_URL",
+        "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+    ).strip()
+    user_agent = os.environ.get("METNO_USER_AGENT", METNO_USER_AGENT_DEFAULT).strip()
+    query = urllib.parse.urlencode({"lat": f"{lat:.4f}", "lon": f"{lon:.4f}"})
+    headers: dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": user_agent or METNO_USER_AGENT_DEFAULT,
+    }
+    if cached_last_mod:
+        headers["If-Modified-Since"] = cached_last_mod
+    if cached_etag:
+        headers["If-None-Match"] = cached_etag
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("MET Norway source deadline exceeded")
+    req = urllib.request.Request(f"{base_url}?{query}", headers=headers)
+    hourly_map: dict[str, float] = {}
+    issued_at_utc: str | None = cached_issued
+    new_last_mod = cached_last_mod
+    new_etag = cached_etag
+    expires_at_epoch = now_epoch + METNO_DEFAULT_CACHE_TTL_SECONDS
+    cache_hit = False
+
+    try:
+        with urllib.request.urlopen(req, timeout=remaining) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            resp_headers = getattr(resp, "headers", None)
+            expires_at_epoch = _parse_http_cache_expiry(resp_headers, now_epoch)
+            if resp_headers is not None:
+                new_last_mod = str(resp_headers.get("Last-Modified") or new_last_mod)
+                new_etag = str(resp_headers.get("ETag") or new_etag)
+
+        props = data.get("properties") or {}
+        meta_updated = (props.get("meta") or {}).get("updated_at")
+        issued_at_utc = _extract_issued_at_utc({"issued_at_utc": meta_updated})
+        for entry in props.get("timeseries") or []:
+            raw_ts = entry.get("time")
+            temp_val = (
+                entry.get("data", {})
+                .get("instant", {})
+                .get("details", {})
+                .get("air_temperature")
+            )
+            if raw_ts is None or temp_val is None:
+                continue
+            try:
+                hour_key = _parse_iso_aware_utc(str(raw_ts)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                hourly_map[hour_key] = _validate_temperature(temp_val, "source_2")
+            except ValueError:
+                continue
+    except urllib.error.HTTPError as err:
+        if err.code == 304 and cached_hourly_raw:
+            hourly_map = json.loads(cached_hourly_raw)
+            expires_at_epoch = _parse_http_cache_expiry(
+                getattr(err, "headers", None), now_epoch
+            )
+            cache_hit = True
+        else:
+            raise
+
+    temp = _extract_temperature_for_hour(
+        {"hourly_temperatures_c": hourly_map}, "source_2", target_hour_utc
+    )
+    reading = {
+        "source": "source_2",
+        "provider": "met_norway",
+        "temperature_c": temp,
+        "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
+        "issued_at_utc": issued_at_utc,
+        "cache_hit": cache_hit,
+    }
+    if ddb_client is not None:
+        cache_item: dict[str, Any] = {
+            "PK": {"S": cache_pk},
+            "SK": {"S": cache_sk},
+            "hourly_temps_json": {"S": json.dumps(hourly_map)},
+            "expires_at_epoch": {"N": str(expires_at_epoch)},
+            "ttl": {"N": str(expires_at_epoch + 3600)},
+        }
+        if issued_at_utc:
+            cache_item["issued_at_utc"] = {"S": issued_at_utc}
+        if new_last_mod:
+            cache_item["last_modified"] = {"S": new_last_mod}
+        if new_etag:
+            cache_item["etag"] = {"S": new_etag}
+        # Persist synchronously after source collection, so cache latency cannot discard this reading.
+        reading["_cache_update"] = {"TableName": table_name, "Item": cache_item}
+    return reading
+
+
+def _fetch_weatherapi(
+    lat: float,
+    lon: float,
+    deadline: float,
+    target_hour_utc: str,
+) -> dict[str, Any]:
+    """Query WeatherAPI forecast for the requested coordinates and UTC hour."""
+    api_key = os.environ.get("WEATHERAPI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing WEATHERAPI_API_KEY for WeatherAPI provider")
+
+    base_url = os.environ.get(
+        "WEATHERAPI_URL", "https://api.weatherapi.com/v1/forecast.json"
+    ).strip()
+    query = urllib.parse.urlencode(
+        {
+            "key": api_key,
+            "q": f"{lat:.4f},{lon:.4f}",
+            "days": 3,
+            "aqi": "no",
+            "alerts": "no",
+        }
+    )
+    remaining = max(0.05, deadline - time.monotonic())
+    req = urllib.request.Request(
+        f"{base_url}?{query}",
+        headers={"Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=remaining) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    retrieved_at_utc = datetime.now(timezone.utc).isoformat()
+    target_epoch = int(_parse_iso_aware_utc(target_hour_utc).timestamp())
+    forecast_days = (data.get("forecast") or {}).get("forecastday") or []
+    for day_entry in forecast_days:
+        for hour_entry in day_entry.get("hour") or []:
+            hour_epoch = hour_entry.get("time_epoch")
+            if isinstance(hour_epoch, int) and hour_epoch == target_epoch:
+                temp = _validate_temperature(hour_entry.get("temp_c"), "source_3")
+                return {
+                    "source": "source_3",
+                    "provider": "weatherapi",
+                    "temperature_c": temp,
+                    "retrieved_at_utc": retrieved_at_utc,
+                    "issued_at_utc": None,
+                }
+    raise ValueError(f"Requested hour {target_hour_utc} not available in source_3")
+
+
 def _query_sources_parallel(
     adapter: str,
     case_name: str,
     fail_sources: set[str],
     timeout_seconds: float,
     target_hour_utc: str,
+    lat: float = DEFAULT_LAT,
+    lon: float = DEFAULT_LON,
+    table_name: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Query all 3 weather sources concurrently under a single global deadline."""
     fixture_data: dict[str, Any] = {}
@@ -416,6 +691,7 @@ def _query_sources_parallel(
     deadline = time.monotonic() + timeout_seconds
     readings: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
+    cache_updates: list[dict[str, Any]] = []
 
     executor = ThreadPoolExecutor(max_workers=len(SOURCE_KEYS))
     try:
@@ -425,6 +701,19 @@ def _query_sources_parallel(
                 fut = executor.submit(
                     _fetch_fixture_source, source_key, fixture_data, fail_sources
                 )
+            elif adapter == "providers":
+                if source_key == "source_1":
+                    fut = executor.submit(
+                        _fetch_open_meteo, lat, lon, deadline, target_hour_utc
+                    )
+                elif source_key == "source_2":
+                    fut = executor.submit(
+                        _fetch_met_norway, lat, lon, deadline, target_hour_utc, table_name
+                    )
+                else:
+                    fut = executor.submit(
+                        _fetch_weatherapi, lat, lon, deadline, target_hour_utc
+                    )
             else:
                 fut = executor.submit(
                     _fetch_live_source, source_key, deadline, target_hour_utc
@@ -437,7 +726,11 @@ def _query_sources_parallel(
         for fut in done:
             source_key = future_to_source[fut]
             try:
-                readings.append(fut.result())
+                reading = fut.result()
+                cache_update = reading.pop("_cache_update", None)
+                if cache_update is not None:
+                    cache_updates.append(cache_update)
+                readings.append(reading)
             except Exception as exc:
                 errors.append({"source": source_key, "error": str(exc)})
 
@@ -449,6 +742,15 @@ def _query_sources_parallel(
             )
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+
+    for cache_update in cache_updates:
+        try:
+            cache_client = _build_aws_client(
+                "dynamodb", timeout_seconds=METNO_CACHE_IO_TIMEOUT_SECONDS,
+            )
+            cache_client.put_item(**cache_update)
+        except Exception as exc:
+            logger.warning("MET Norway cache write failed: %s", exc)
 
     return readings, errors
 
@@ -550,6 +852,9 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             fail_sources=fail_sources,
             timeout_seconds=timeout_seconds,
             target_hour_utc=target_time_utc,
+            lat=lat,
+            lon=lon,
+            table_name=table_name,
         )
     except Exception as exc:
         return _json_response(
