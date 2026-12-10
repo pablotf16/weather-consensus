@@ -22,8 +22,17 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 
 DAY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+TENANT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 CONSENSUS_THRESHOLD_C = 3.0
 QUERY_LIMIT = 100
+
+
+class TenantAuthorizationError(Exception):
+    """Raised when the IAM principal or local header is not authorized for a tenant."""
+
+
+class TenantConfigError(Exception):
+    """Raised when TENANT_MAP_JSON configuration is invalid."""
 
 
 def _build_aws_client(service_name: str) -> Any:
@@ -50,45 +59,59 @@ def _json_response(status_code: int, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _sanitize_tenant(raw: str) -> str:
-    """Normalize tenant identifier to lowercase [a-z0-9_-]."""
-    cleaned = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-")
-    return cleaned or "local-tenant"
+def _validate_tenant_id(tenant_id: str) -> str:
+    """Validate explicit tenant identifier without lossy normalization."""
+    if not isinstance(tenant_id, str) or not TENANT_ID_PATTERN.match(tenant_id):
+        raise TenantAuthorizationError(
+            "Tenant identifier must match ^[a-z0-9][a-z0-9_-]{0,63}$"
+        )
+    return tenant_id
 
 
-def extract_tenant(event: dict[str, Any]) -> str:
-    """Derive tenant (empresa) from API Gateway IAM authorizer context."""
+def _load_tenant_map() -> dict[str, str]:
+    """Load explicit IAM principal -> tenant_id mapping from TENANT_MAP_JSON."""
+    raw = os.environ.get("TENANT_MAP_JSON", "{}").strip() or "{}"
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise TenantConfigError(f"Invalid TENANT_MAP_JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise TenantConfigError("TENANT_MAP_JSON must be a JSON object")
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
+def resolve_tenant(event: dict[str, Any]) -> str:
+    """Resolve and authorize tenant (empresa) from IAM principal or local header."""
+    tenant_map = _load_tenant_map()
     iam_ctx = (
         event.get("requestContext", {})
         .get("authorizer", {})
         .get("iam", {})
     )
-    if isinstance(iam_ctx, dict) and iam_ctx:
+    if isinstance(iam_ctx, dict):
         user_arn = iam_ctx.get("userArn") or ""
         if isinstance(user_arn, str) and user_arn:
+            if user_arn in tenant_map:
+                return _validate_tenant_id(tenant_map[user_arn])
             if ":assumed-role/" in user_arn:
-                after = user_arn.split(":assumed-role/", 1)[1]
-                return _sanitize_tenant(after.split("/", 1)[0])
-            if ":user/" in user_arn:
-                after = user_arn.split(":user/", 1)[1]
-                return _sanitize_tenant(after.rsplit("/", 1)[-1])
-            tail = user_arn.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
-            return _sanitize_tenant(tail)
+                prefix, rest = user_arn.split(":assumed-role/", 1)
+                role_name = rest.split("/", 1)[0]
+                role_arn = f"{prefix}:assumed-role/{role_name}"
+                if role_arn in tenant_map:
+                    return _validate_tenant_id(tenant_map[role_arn])
 
-        for key in ("userId", "callerId", "accountId"):
-            val = iam_ctx.get(key)
-            if isinstance(val, str) and val.strip():
-                return _sanitize_tenant(val)
+    environment = os.environ.get("ENVIRONMENT", "aws").strip().lower()
+    allow_header = os.environ.get("ALLOW_TENANT_HEADER", "false").strip().lower() == "true"
+    if environment == "local" and allow_header:
+        headers = event.get("headers") or {}
+        if isinstance(headers, dict):
+            lower_headers = {str(k).lower(): v for k, v in headers.items()}
+            for header_name in ("x-empresa", "x-tenant-id"):
+                val = lower_headers.get(header_name)
+                if isinstance(val, str) and val.strip():
+                    return _validate_tenant_id(val.strip())
 
-    headers = event.get("headers") or {}
-    if isinstance(headers, dict):
-        lower_headers = {str(k).lower(): v for k, v in headers.items()}
-        for header_name in ("x-empresa", "x-tenant-id"):
-            val = lower_headers.get(header_name)
-            if isinstance(val, str) and val.strip():
-                return _sanitize_tenant(val)
-
-    return "local-tenant"
+    raise TenantAuthorizationError("IAM principal is not authorized for any tenant")
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -122,7 +145,26 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             },
         )
 
-    empresa = extract_tenant(event)
+    try:
+        empresa = resolve_tenant(event)
+    except TenantConfigError as exc:
+        return _json_response(
+            503,
+            {
+                "request_id": request_id,
+                "error": "CONFIG_ERROR",
+                "cause": str(exc),
+            },
+        )
+    except TenantAuthorizationError as exc:
+        return _json_response(
+            403,
+            {
+                "request_id": request_id,
+                "error": "UNAUTHORIZED_TENANT",
+                "cause": str(exc),
+            },
+        )
     pk = f"TENANT#{empresa}#DAY#{day}"
     s3_report_key = f"reports/{empresa}/{day}/reporte.json"
 

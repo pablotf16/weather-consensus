@@ -25,6 +25,11 @@ import urllib.request
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_MINISTACK_ENDPOINT = "http://localhost:4566"
+EXPECTED_CASES: dict[str, tuple[float, float, bool]] = {
+    "A": (20.0, 3.0, True),
+    "B": (19.0, 2.0, True),
+    "C": (20.0, 9.0, False),
+}
 
 
 def _load_boto_modules() -> tuple[Any, Any, Any, Any, Any]:
@@ -252,6 +257,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip S3/DynamoDB existence verification after HTTP response",
     )
+    parser.add_argument(
+        "--expected-status",
+        type=int,
+        default=None,
+        help="Expected HTTP status code for POST /consultas (inferred if omitted)",
+    )
+    parser.add_argument(
+        "--expected-min-count",
+        type=int,
+        default=0,
+        help="Minimum expected record count for GET /reportes (default: 0)",
+    )
     return parser.parse_args(argv)
 
 
@@ -291,6 +308,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.case:
         case_upper = args.case.upper()
+        failed_sources = {
+            s.strip().lower() for s in args.fail_sources.split(",") if s.strip()
+        }
+        expected_status = (
+            args.expected_status
+            if args.expected_status is not None
+            else (503 if len(failed_sources) >= 2 else 200)
+        )
+
         payload: dict[str, Any] = {"case": case_upper, "day": args.day}
         if args.fail_sources:
             payload["fail_sources"] = args.fail_sources
@@ -305,19 +331,54 @@ def main(argv: list[str] | None = None) -> int:
             tenant_header=args.tenant or None,
         )
         print(f"=== POST /consultas (case={case_upper}) ===")
-        print(f"HTTP Status : {status}")
+        print(f"HTTP Status : {status} (expected {expected_status})")
         print(f"Request ID  : {body.get('request_id', 'N/A')}")
         print(f"Latency     : {latency_ms} ms")
         print(json.dumps(body, indent=2, ensure_ascii=False))
 
-        if status == 200 and not args.skip_verify and s3_client and ddb_client:
-            if not bucket:
-                print("[FAIL] S3 bucket name not resolved; pass --bucket")
-                all_ok = False
-            else:
-                all_ok = _verify_consulta(s3_client, ddb_client, bucket, table, body) and all_ok
-        elif status >= 400 and not args.fail_sources:
+        if status != expected_status:
+            print(f"[FAIL] Expected HTTP {expected_status}, got {status}")
             all_ok = False
+        elif status == 200:
+            summary = body.get("summary") or {}
+            expected_valid = 3 - len(failed_sources)
+            if summary.get("sources_valid") != expected_valid:
+                print(
+                    f"[FAIL] Expected sources_valid={expected_valid}, got {summary.get('sources_valid')}"
+                )
+                all_ok = False
+            if summary.get("partial_coverage") != (expected_valid < 3):
+                print(
+                    f"[FAIL] Expected partial_coverage={expected_valid < 3}, got {summary.get('partial_coverage')}"
+                )
+                all_ok = False
+            if not failed_sources and case_upper in EXPECTED_CASES:
+                exp_med, exp_rng, exp_thr = EXPECTED_CASES[case_upper]
+                if (
+                    summary.get("median_c") != exp_med
+                    or summary.get("range_c") != exp_rng
+                    or summary.get("within_threshold") != exp_thr
+                ):
+                    print(
+                        f"[FAIL] Case {case_upper} mismatch: expected ({exp_med}, {exp_rng}, {exp_thr}), "
+                        f"got ({summary.get('median_c')}, {summary.get('range_c')}, {summary.get('within_threshold')})"
+                    )
+                    all_ok = False
+
+            if not args.skip_verify and s3_client and ddb_client:
+                if not bucket:
+                    print("[FAIL] S3 bucket name not resolved; pass --bucket")
+                    all_ok = False
+                else:
+                    all_ok = _verify_consulta(s3_client, ddb_client, bucket, table, body) and all_ok
+        elif status == 503:
+            if (
+                body.get("error") != "INSUFFICIENT_SOURCES"
+                or not body.get("request_id")
+                or not body.get("cause")
+            ):
+                print("[FAIL] Expected INSUFFICIENT_SOURCES with request_id and cause on 503")
+                all_ok = False
 
     if args.report:
         query = urllib.parse.urlencode({"day": args.day})
@@ -330,19 +391,44 @@ def main(argv: list[str] | None = None) -> int:
             tenant_header=args.tenant or None,
         )
         print(f"=== GET /reportes (day={args.day}) ===")
-        print(f"HTTP Status : {status}")
+        print(f"HTTP Status : {status} (expected 200)")
         print(f"Request ID  : {body.get('request_id', 'N/A')}")
         print(f"Latency     : {latency_ms} ms")
         print(json.dumps(body, indent=2, ensure_ascii=False))
 
-        if status == 200 and not args.skip_verify and s3_client:
-            if not bucket:
-                print("[FAIL] S3 bucket name not resolved; pass --bucket")
+        if status != 200:
+            print(f"[FAIL] Expected HTTP 200 on GET /reportes, got {status}")
+            all_ok = False
+        else:
+            required_keys = (
+                "count",
+                "avg_range_c",
+                "within_3c_count",
+                "within_3c_ratio",
+                "truncated",
+                "s3_report_key",
+            )
+            missing = [k for k in required_keys if k not in body]
+            if missing:
+                print(f"[FAIL] Missing report fields: {missing}")
                 all_ok = False
             else:
-                all_ok = _verify_reporte(s3_client, bucket, body) and all_ok
-        elif status >= 400:
-            all_ok = False
+                if body["count"] < args.expected_min_count:
+                    print(
+                        f"[FAIL] Expected count >= {args.expected_min_count}, got {body['count']}"
+                    )
+                    all_ok = False
+                ratio = float(body["within_3c_ratio"])
+                if not (0.0 <= ratio <= 1.0):
+                    print(f"[FAIL] Invalid within_3c_ratio: {ratio}")
+                    all_ok = False
+
+            if not args.skip_verify and s3_client:
+                if not bucket:
+                    print("[FAIL] S3 bucket name not resolved; pass --bucket")
+                    all_ok = False
+                else:
+                    all_ok = _verify_reporte(s3_client, bucket, body) and all_ok
 
     return 0 if all_ok else 1
 

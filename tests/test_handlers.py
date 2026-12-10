@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "functions" / "consulta"))
 sys.path.insert(0, str(ROOT_DIR / "functions" / "reporte"))
-
-import importlib.util
 
 
 def _load_module(name: str, file_path: Path):
@@ -30,6 +30,11 @@ consulta_handler = _load_module(
 reporte_handler = _load_module(
     "reporte_handler", ROOT_DIR / "functions" / "reporte" / "handler.py"
 )
+
+DEFAULT_TENANT_MAP = {
+    "arn:aws:iam::123456789012:user/acme": "acme",
+    "arn:aws:iam::123456789012:user/acme.ops": "acme-dot-ops",
+}
 
 
 def _iam_event(user_arn: str = "arn:aws:iam::123456789012:user/acme") -> dict:
@@ -49,6 +54,9 @@ class TestConsultaHandler(unittest.TestCase):
         self.env_patch = patch.dict(
             os.environ,
             {
+                "ENVIRONMENT": "aws",
+                "ALLOW_TENANT_HEADER": "false",
+                "TENANT_MAP_JSON": json.dumps(DEFAULT_TENANT_MAP),
                 "S3_BUCKET": "wc-bucket-test",
                 "DDB_TABLE": "wc-results",
                 "WEATHER_ADAPTER": "fixture",
@@ -150,12 +158,116 @@ class TestConsultaHandler(unittest.TestCase):
         self.assertIn("S3 unavailable", body["cause"])
         ddb_mock.put_item.assert_not_called()
 
+    def test_tenant_isolation_no_collision_and_403(self) -> None:
+        # acme.ops is authorized -> maps to acme-dot-ops
+        s3_mock = MagicMock()
+        ddb_mock = MagicMock()
+        event_ok = _iam_event("arn:aws:iam::123456789012:user/acme.ops")
+        event_ok["body"] = json.dumps({"case": "A", "day": "2026-12-09"})
+        with patch.object(
+            consulta_handler,
+            "_build_aws_client",
+            side_effect=lambda s: s3_mock if s == "s3" else ddb_mock,
+        ):
+            resp_ok = consulta_handler.lambda_handler(event_ok, None)
+        self.assertEqual(resp_ok["statusCode"], 200)
+        self.assertEqual(json.loads(resp_ok["body"])["empresa"], "acme-dot-ops")
+
+        # acme-ops is NOT in TENANT_MAP_JSON -> must return 403 without collision
+        event_denied = _iam_event("arn:aws:iam::123456789012:user/acme-ops")
+        event_denied["body"] = json.dumps({"case": "A", "day": "2026-12-09"})
+        resp_denied = consulta_handler.lambda_handler(event_denied, None)
+        self.assertEqual(resp_denied["statusCode"], 403)
+        self.assertEqual(json.loads(resp_denied["body"])["error"], "UNAUTHORIZED_TENANT")
+
+    def test_header_rejected_in_aws_and_allowed_in_local(self) -> None:
+        event_hdr = {"headers": {"x-empresa": "tenant-a"}, "body": json.dumps({"case": "A"})}
+        resp_aws = consulta_handler.lambda_handler(event_hdr, None)
+        self.assertEqual(resp_aws["statusCode"], 403)
+
+        s3_mock = MagicMock()
+        ddb_mock = MagicMock()
+        with patch.dict(
+            os.environ,
+            {"ENVIRONMENT": "local", "ALLOW_TENANT_HEADER": "true"},
+            clear=False,
+        ):
+            with patch.object(
+                consulta_handler,
+                "_build_aws_client",
+                side_effect=lambda s: s3_mock if s == "s3" else ddb_mock,
+            ):
+                resp_local = consulta_handler.lambda_handler(event_hdr, None)
+        self.assertEqual(resp_local["statusCode"], 200)
+        self.assertEqual(json.loads(resp_local["body"])["empresa"], "tenant-a")
+
+    def test_global_deadline_one_slow_source_returns_200_fast(self) -> None:
+        s3_mock = MagicMock()
+        ddb_mock = MagicMock()
+
+        def slow_source(source_key: str, deadline: float):
+            if source_key == "source_1":
+                time.sleep(0.6)
+                return {"source": source_key, "provider": "slow", "temperature_c": 99.0}
+            return {"source": source_key, "provider": source_key, "temperature_c": 20.0}
+
+        event = _iam_event()
+        event["body"] = json.dumps({"case": "A", "day": "2026-12-09"})
+        start = time.monotonic()
+        with patch.dict(
+            os.environ,
+            {"WEATHER_ADAPTER": "live", "SOURCE_TIMEOUT_SECONDS": "0.15"},
+            clear=False,
+        ):
+            with patch.object(consulta_handler, "_fetch_live_source", side_effect=slow_source):
+                with patch.object(
+                    consulta_handler,
+                    "_build_aws_client",
+                    side_effect=lambda s: s3_mock if s == "s3" else ddb_mock,
+                ):
+                    resp = consulta_handler.lambda_handler(event, None)
+        elapsed = time.monotonic() - start
+
+        self.assertLess(elapsed, 0.4)
+        self.assertEqual(resp["statusCode"], 200)
+        body = json.loads(resp["body"])
+        self.assertTrue(body["summary"]["partial_coverage"])
+        self.assertEqual(body["summary"]["sources_valid"], 2)
+        self.assertEqual(body["summary"]["median_c"], 20.0)
+        time.sleep(0.5)
+        self.assertEqual(body["summary"]["sources_valid"], 2)
+
+    def test_global_deadline_two_slow_sources_return_503_fast(self) -> None:
+        def slow_sources(source_key: str, deadline: float):
+            if source_key in ("source_1", "source_2"):
+                time.sleep(0.6)
+            return {"source": source_key, "provider": source_key, "temperature_c": 20.0}
+
+        event = _iam_event()
+        event["body"] = json.dumps({"case": "A", "day": "2026-12-09"})
+        start = time.monotonic()
+        with patch.dict(
+            os.environ,
+            {"WEATHER_ADAPTER": "live", "SOURCE_TIMEOUT_SECONDS": "0.15"},
+            clear=False,
+        ):
+            with patch.object(consulta_handler, "_fetch_live_source", side_effect=slow_sources):
+                resp = consulta_handler.lambda_handler(event, None)
+        elapsed = time.monotonic() - start
+
+        self.assertLess(elapsed, 0.4)
+        self.assertEqual(resp["statusCode"], 503)
+        self.assertEqual(json.loads(resp["body"])["error"], "INSUFFICIENT_SOURCES")
+
 
 class TestReporteHandler(unittest.TestCase):
     def setUp(self) -> None:
         self.env_patch = patch.dict(
             os.environ,
             {
+                "ENVIRONMENT": "aws",
+                "ALLOW_TENANT_HEADER": "false",
+                "TENANT_MAP_JSON": json.dumps(DEFAULT_TENANT_MAP),
                 "S3_BUCKET": "wc-bucket-test",
                 "DDB_TABLE": "wc-results",
             },
@@ -238,6 +350,13 @@ class TestReporteHandler(unittest.TestCase):
         self.assertIn("request_id", body)
         self.assertIn("DynamoDB timeout", body["cause"])
         s3_mock.put_object.assert_not_called()
+
+    def test_report_unauthorized_tenant_returns_403(self) -> None:
+        event = _iam_event("arn:aws:iam::123456789012:user/acme-ops")
+        event["queryStringParameters"] = {"day": "2026-12-09"}
+        resp = reporte_handler.lambda_handler(event, None)
+        self.assertEqual(resp["statusCode"], 403)
+        self.assertEqual(json.loads(resp["body"])["error"], "UNAUTHORIZED_TENANT")
 
 
 if __name__ == "__main__":

@@ -33,3 +33,17 @@ variable "fail_sources" {
   type        = string
   default     = ""
 }
+
+variable "tenant_map" {
+  description = "Explicit mapping of IAM principal ARN to authorized tenant ID"
+  type        = map(string)
+  default = {
+    "arn:aws:iam::000000000000:root" = "local-root"
+  }
+}
+
+variable "allow_tenant_header" {
+  description = "Allow x-empresa/x-tenant-id header fallback in local environment"
+  type        = bool
+  default     = true
+}

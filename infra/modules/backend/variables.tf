@@ -54,3 +54,15 @@ variable "lambda_aws_endpoint_url" {
   type        = string
   default     = ""
 }
+
+variable "tenant_map" {
+  description = "Explicit mapping of IAM principal ARN to authorized tenant ID"
+  type        = map(string)
+  default     = {}
+}
+
+variable "allow_tenant_header" {
+  description = "Allow x-empresa/x-tenant-id header fallback (local environment only)"
+  type        = bool
+  default     = false
+}

@@ -29,4 +29,6 @@ module "backend" {
   weather_adapter         = var.weather_adapter
   fail_sources            = var.fail_sources
   lambda_aws_endpoint_url = var.lambda_aws_endpoint_url
+  tenant_map              = var.tenant_map
+  allow_tenant_header     = var.allow_tenant_header
 }

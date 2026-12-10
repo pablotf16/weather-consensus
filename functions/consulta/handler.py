@@ -10,7 +10,7 @@ Handles synchronous POST /consultas requests from API Gateway HTTP API (AWS_IAM)
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import json
 import logging
@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import statistics
+import time
 from typing import Any
 import urllib.request
 import uuid
@@ -26,8 +27,17 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 
 DAY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+TENANT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SOURCE_KEYS = ("source_1", "source_2", "source_3")
 CONSENSUS_THRESHOLD_C = 3.0
+
+
+class TenantAuthorizationError(Exception):
+    """Raised when the IAM principal or local header is not authorized for a tenant."""
+
+
+class TenantConfigError(Exception):
+    """Raised when TENANT_MAP_JSON configuration is invalid."""
 
 
 def _build_aws_client(service_name: str) -> Any:
@@ -54,45 +64,59 @@ def _json_response(status_code: int, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _sanitize_tenant(raw: str) -> str:
-    """Normalize tenant identifier to lowercase [a-z0-9_-]."""
-    cleaned = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-")
-    return cleaned or "local-tenant"
+def _validate_tenant_id(tenant_id: str) -> str:
+    """Validate explicit tenant identifier without lossy normalization."""
+    if not isinstance(tenant_id, str) or not TENANT_ID_PATTERN.match(tenant_id):
+        raise TenantAuthorizationError(
+            "Tenant identifier must match ^[a-z0-9][a-z0-9_-]{0,63}$"
+        )
+    return tenant_id
 
 
-def extract_tenant(event: dict[str, Any]) -> str:
-    """Derive tenant (empresa) from API Gateway IAM authorizer context."""
+def _load_tenant_map() -> dict[str, str]:
+    """Load explicit IAM principal -> tenant_id mapping from TENANT_MAP_JSON."""
+    raw = os.environ.get("TENANT_MAP_JSON", "{}").strip() or "{}"
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise TenantConfigError(f"Invalid TENANT_MAP_JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise TenantConfigError("TENANT_MAP_JSON must be a JSON object")
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
+def resolve_tenant(event: dict[str, Any]) -> str:
+    """Resolve and authorize tenant (empresa) from IAM principal or local header."""
+    tenant_map = _load_tenant_map()
     iam_ctx = (
         event.get("requestContext", {})
         .get("authorizer", {})
         .get("iam", {})
     )
-    if isinstance(iam_ctx, dict) and iam_ctx:
+    if isinstance(iam_ctx, dict):
         user_arn = iam_ctx.get("userArn") or ""
         if isinstance(user_arn, str) and user_arn:
+            if user_arn in tenant_map:
+                return _validate_tenant_id(tenant_map[user_arn])
             if ":assumed-role/" in user_arn:
-                after = user_arn.split(":assumed-role/", 1)[1]
-                return _sanitize_tenant(after.split("/", 1)[0])
-            if ":user/" in user_arn:
-                after = user_arn.split(":user/", 1)[1]
-                return _sanitize_tenant(after.rsplit("/", 1)[-1])
-            tail = user_arn.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
-            return _sanitize_tenant(tail)
+                prefix, rest = user_arn.split(":assumed-role/", 1)
+                role_name = rest.split("/", 1)[0]
+                role_arn = f"{prefix}:assumed-role/{role_name}"
+                if role_arn in tenant_map:
+                    return _validate_tenant_id(tenant_map[role_arn])
 
-        for key in ("userId", "callerId", "accountId"):
-            val = iam_ctx.get(key)
-            if isinstance(val, str) and val.strip():
-                return _sanitize_tenant(val)
+    environment = os.environ.get("ENVIRONMENT", "aws").strip().lower()
+    allow_header = os.environ.get("ALLOW_TENANT_HEADER", "false").strip().lower() == "true"
+    if environment == "local" and allow_header:
+        headers = event.get("headers") or {}
+        if isinstance(headers, dict):
+            lower_headers = {str(k).lower(): v for k, v in headers.items()}
+            for header_name in ("x-empresa", "x-tenant-id"):
+                val = lower_headers.get(header_name)
+                if isinstance(val, str) and val.strip():
+                    return _validate_tenant_id(val.strip())
 
-    headers = event.get("headers") or {}
-    if isinstance(headers, dict):
-        lower_headers = {str(k).lower(): v for k, v in headers.items()}
-        for header_name in ("x-empresa", "x-tenant-id"):
-            val = lower_headers.get(header_name)
-            if isinstance(val, str) and val.strip():
-                return _sanitize_tenant(val)
-
-    return "local-tenant"
+    raise TenantAuthorizationError("IAM principal is not authorized for any tenant")
 
 
 def _parse_body(event: dict[str, Any]) -> dict[str, Any]:
@@ -164,15 +188,16 @@ def _fetch_fixture_source(
     }
 
 
-def _fetch_live_source(source_key: str, timeout_seconds: float) -> dict[str, Any]:
-    """Fetch a single source temperature over HTTP JSON."""
+def _fetch_live_source(source_key: str, deadline: float) -> dict[str, Any]:
+    """Fetch a single source temperature over HTTP JSON within the remaining deadline."""
     env_key = f"{source_key.upper()}_URL"
     url = os.environ.get(env_key, "").strip()
     if not url:
         raise RuntimeError(f"Missing {env_key} for live adapter")
 
+    remaining = max(0.05, deadline - time.monotonic())
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+    with urllib.request.urlopen(req, timeout=remaining) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     if "temperature_c" in data:
@@ -196,7 +221,7 @@ def _query_sources_parallel(
     fail_sources: set[str],
     timeout_seconds: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Query all 3 weather sources concurrently with per-source timeout."""
+    """Query all 3 weather sources concurrently under a single global deadline."""
     fixture_data: dict[str, Any] = {}
     if adapter == "fixture":
         fixture_path = _resolve_fixtures_dir() / f"case_{case_name.lower()}.json"
@@ -204,29 +229,40 @@ def _query_sources_parallel(
             raise FileNotFoundError(f"Fixture not found: {fixture_path}")
         fixture_data = json.loads(fixture_path.read_text(encoding="utf-8"))
 
+    deadline = time.monotonic() + timeout_seconds
     readings: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
 
-    with ThreadPoolExecutor(max_workers=len(SOURCE_KEYS)) as executor:
-        futures = {}
+    executor = ThreadPoolExecutor(max_workers=len(SOURCE_KEYS))
+    try:
+        future_to_source: dict[Any, str] = {}
         for source_key in SOURCE_KEYS:
             if adapter == "fixture":
                 fut = executor.submit(
                     _fetch_fixture_source, source_key, fixture_data, fail_sources
                 )
             else:
-                fut = executor.submit(_fetch_live_source, source_key, timeout_seconds)
-            futures[source_key] = fut
+                fut = executor.submit(_fetch_live_source, source_key, deadline)
+            future_to_source[fut] = source_key
 
-        for source_key, fut in futures.items():
+        remaining = max(0.0, deadline - time.monotonic())
+        done, not_done = wait(future_to_source.keys(), timeout=remaining)
+
+        for fut in done:
+            source_key = future_to_source[fut]
             try:
-                readings.append(fut.result(timeout=timeout_seconds))
-            except FuturesTimeout:
-                errors.append(
-                    {"source": source_key, "error": f"Timeout after {timeout_seconds}s"}
-                )
+                readings.append(fut.result())
             except Exception as exc:
                 errors.append({"source": source_key, "error": str(exc)})
+
+        for fut in not_done:
+            source_key = future_to_source[fut]
+            fut.cancel()
+            errors.append(
+                {"source": source_key, "error": f"Timeout after {timeout_seconds}s"}
+            )
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     return readings, errors
 
@@ -272,7 +308,26 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             },
         )
 
-    empresa = extract_tenant(event)
+    try:
+        empresa = resolve_tenant(event)
+    except TenantConfigError as exc:
+        return _json_response(
+            503,
+            {
+                "request_id": request_id,
+                "error": "CONFIG_ERROR",
+                "cause": str(exc),
+            },
+        )
+    except TenantAuthorizationError as exc:
+        return _json_response(
+            403,
+            {
+                "request_id": request_id,
+                "error": "UNAUTHORIZED_TENANT",
+                "cause": str(exc),
+            },
+        )
     adapter = os.environ.get("WEATHER_ADAPTER", "fixture").strip().lower()
     timeout_seconds = float(os.environ.get("SOURCE_TIMEOUT_SECONDS", "2.0"))
     fail_sources = _parse_fail_sources(body)

@@ -6,8 +6,11 @@ locals {
 
   base_env_vars = merge(
     {
-      S3_BUCKET = aws_s3_bucket.data.bucket
-      DDB_TABLE = aws_dynamodb_table.results.name
+      ENVIRONMENT         = var.environment
+      S3_BUCKET           = aws_s3_bucket.data.bucket
+      DDB_TABLE           = aws_dynamodb_table.results.name
+      TENANT_MAP_JSON     = jsonencode(var.tenant_map)
+      ALLOW_TENANT_HEADER = var.allow_tenant_header ? "true" : "false"
     },
     var.lambda_aws_endpoint_url != "" ? {
       AWS_ENDPOINT_URL = var.lambda_aws_endpoint_url

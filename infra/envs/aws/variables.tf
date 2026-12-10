@@ -27,3 +27,9 @@ variable "fail_sources" {
   type        = string
   default     = ""
 }
+
+variable "tenant_map" {
+  description = "Explicit mapping of IAM principal ARN to authorized tenant ID"
+  type        = map(string)
+  default     = {}
+}
