@@ -143,6 +143,15 @@ python3 scripts/test_flow.py --env aws --case A
 python3 scripts/test_flow.py --env aws --report
 ```
 
+Si el despliegue usa `WEATHER_ADAPTER=live`, usa `--live` en lugar de `--case`:
+
+```bash
+python3 scripts/test_flow.py --env aws --live --lat -33.4489 --lon -70.6693 \
+  --target-time-utc 2026-12-15T15:00:00Z
+```
+
+Elige una hora cubierta por las fuentes configuradas. Este modo omite los controles de prueba y admite dos o tres fuentes válidas, sin exigir las temperaturas sintéticas A/B/C. El adaptador genérico todavía requiere configurar `SOURCE_1_URL`, `SOURCE_2_URL` y `SOURCE_3_URL` en Lambda; la integración de los proveedores reales y su configuración en Terraform siguen pendientes. Cada respuesta directa del proveedor debe incluir su fecha de validez en `target_time_utc`; una temperatura sin fecha o de otra hora se descarta.
+
 ---
 
 ## Variables de entorno de las Lambdas

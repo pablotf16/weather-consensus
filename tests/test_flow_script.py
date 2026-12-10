@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import importlib.util
+import contextlib
+import io
+import json
 import math
+import os
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 
@@ -25,6 +29,55 @@ test_flow = _load_test_flow()
 
 
 class TestFlowAssertions(unittest.TestCase):
+    def test_live_cli_matches_backend_without_fixture_controls(self) -> None:
+        spec = importlib.util.spec_from_file_location("live_consulta", ROOT_DIR / "functions/consulta/handler.py")
+        handler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(handler)
+        target = "2026-12-15T15:00:00Z"
+        requests = []
+        def invoke(**kwargs):
+            payload = kwargs["body_dict"]
+            requests.append(payload)
+            event = {"body": json.dumps(payload), "requestContext": {"authorizer": {"iam": {
+                "userArn": "arn:aws:iam::123456789012:user/acme",
+            }}}}
+            response = handler.lambda_handler(event, None)
+            return response["statusCode"], json.loads(response["body"]), 1.0
+        def urlopen(request, timeout):
+            payload = {"temperature_c": 27.5, "target_time_utc": (
+                "2026-12-14T15:00:00Z" if request.full_url.endswith("/1") else target
+            )}
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+            return response
+        env = {
+            "WEATHER_ADAPTER": "live", "ENVIRONMENT": "aws", "S3_BUCKET": "test",
+            "TENANT_MAP_JSON": json.dumps({"arn:aws:iam::123456789012:user/acme": "acme"}),
+            **{f"SOURCE_{i}_URL": f"https://weather.invalid/{i}" for i in (1, 2, 3)},
+        }
+        with patch.dict(os.environ, env), patch.object(handler.urllib.request, "urlopen", side_effect=urlopen), patch.object(
+            handler, "_build_aws_client", return_value=MagicMock(),
+        ), patch.object(test_flow, "signed_request", side_effect=invoke), patch.object(
+            test_flow, "_read_terraform_outputs", return_value={},
+        ), contextlib.redirect_stdout(io.StringIO()):
+            code = test_flow.main([
+                "--env", "aws", "--live", "--lat", "-33.45", "--lon", "-70.66",
+                "--target-time-utc", target, "--api-endpoint", "https://api.invalid", "--skip-verify",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(requests, [{"lat": -33.45, "lon": -70.66, "target_time_utc": target}])
+
+    def test_live_cli_rejects_invalid_coordinates_and_failure_controls(self) -> None:
+        base = ["--live", "--api-endpoint", "https://api.invalid", "--skip-verify"]
+        for args in (
+            [], ["--lat", "-33.4"], ["--lat", "nan", "--lon", "-70.6"],
+            ["--lat", "-33.4", "--lon", "181"],
+            ["--lat", "-33.4", "--lon", "-70.6", "--fail-sources", "source_1"],
+        ):
+            with patch.object(test_flow, "signed_request") as request:
+                self.assertEqual(test_flow.main(base + args), 2)
+                request.assert_not_called()
+
     def _report_exit(self, report: dict, expect_abc: bool = False) -> int:
         argv = ["--env", "local", "--report", "--api-endpoint", "http://fake", "--skip-verify"]
         if expect_abc:

@@ -13,17 +13,24 @@
 
 ### `POST /consultas`
 
-**Body (JSON opcional):**
+**Body (JSON):**
 ```json
 {
+  "lat": -33.4489,
+  "lon": -70.6693,
+  "target_time_utc": "2026-12-09T15:00:00Z",
   "case": "A",
   "day": "2026-12-09",
   "fail_sources": "source_1"
 }
 ```
-- `case`: `"A"`, `"B"` o `"C"` (por defecto `"A"`).
-- `day`: fecha `YYYY-MM-DD` (por defecto fecha UTC actual).
-- `fail_sources`: opcional, lista o string separado por comas para simular fallos en modo `fixture`.
+- `lat` y `lon`: coordenadas finitas (`-90 <= lat <= 90`, `-180 <= lon <= 180`). Obligatorias en modo `live`; opcionales en `fixture` (por defecto Santiago `-33.4489, -70.6693`).
+- `target_time_utc`: timestamp ISO-8601 con zona horaria (`Z` u offset, nunca naive); se normaliza a la hora UTC (`YYYY-MM-DDTHH:00:00Z`). Si también se envía `day`, ambos deben coincidir en la fecha UTC.
+- `case` y `fail_sources`: controles de prueba **solo permitidos en `WEATHER_ADAPTER=fixture`** (en modo `live` devuelven HTTP `400 TEST_CONTROLS_DISABLED`).
+- **Validación física por fuente:** solo se aceptan temperaturas finitas en `[-90.0, 65.0]` °C correspondientes al instante UTC solicitado. Las series horarias deben contener ese instante exacto; los formatos directos `temperature_c` y `current.temperature_2m` deben incluir `target_time_utc` con zona horaria en el objeto principal de la respuesta del proveedor. Si falta o no coincide, la fuente es inválida. La hora de obtención y la fecha de emisión no sustituyen a la fecha de validez.
+- **Metadatos temporales:** cada lectura registra `retrieved_at_utc` (momento de obtención) e `issued_at_utc` (`null` si el proveedor no entrega fecha de emisión del pronóstico).
+
+Para comprobar un despliegue configurado en modo `live`, usa `scripts/test_flow.py --live --lat ... --lon ... --target-time-utc ...`. Este modo omite `case` y `fail_sources`, admite cobertura parcial de dos fuentes y no compara los resultados con los valores sintéticos A/B/C. Si omites `--day`, el backend deriva la fecha de la hora objetivo; `--day` explícito debe ser consistente con ella. Los adaptadores de los tres proveedores reales siguen pendientes: esta opción permite probar el contrato del adaptador genérico existente.
 
 **Respuesta HTTP `200` (consenso válido, `>= 2` fuentes):**
 ```json
