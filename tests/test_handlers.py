@@ -282,14 +282,26 @@ class TestConsultaHandler(unittest.TestCase):
         s3_mock = MagicMock()
         ddb_mock = MagicMock()
 
-        def slow_source(source_key: str, deadline: float):
+        def slow_source(source_key: str, deadline: float, target_hour_utc: str):
             if source_key == "source_1":
                 time.sleep(0.6)
-                return {"source": source_key, "provider": "slow", "temperature_c": 99.0}
-            return {"source": source_key, "provider": source_key, "temperature_c": 20.0}
+                return {
+                    "source": source_key,
+                    "provider": "slow",
+                    "temperature_c": 99.0,
+                    "retrieved_at_utc": "2026-12-09T00:00:00+00:00",
+                    "issued_at_utc": None,
+                }
+            return {
+                "source": source_key,
+                "provider": source_key,
+                "temperature_c": 20.0,
+                "retrieved_at_utc": "2026-12-09T00:00:00+00:00",
+                "issued_at_utc": None,
+            }
 
         event = _iam_event()
-        event["body"] = json.dumps({"case": "A", "day": "2026-12-09"})
+        event["body"] = json.dumps({"lat": -33.45, "lon": -70.66, "day": "2026-12-09"})
         start = time.monotonic()
         with patch.dict(
             os.environ,
@@ -315,13 +327,19 @@ class TestConsultaHandler(unittest.TestCase):
         self.assertEqual(body["summary"]["sources_valid"], 2)
 
     def test_global_deadline_two_slow_sources_return_503_fast(self) -> None:
-        def slow_sources(source_key: str, deadline: float):
+        def slow_sources(source_key: str, deadline: float, target_hour_utc: str):
             if source_key in ("source_1", "source_2"):
                 time.sleep(0.6)
-            return {"source": source_key, "provider": source_key, "temperature_c": 20.0}
+            return {
+                "source": source_key,
+                "provider": source_key,
+                "temperature_c": 20.0,
+                "retrieved_at_utc": "2026-12-09T00:00:00+00:00",
+                "issued_at_utc": None,
+            }
 
         event = _iam_event()
-        event["body"] = json.dumps({"case": "A", "day": "2026-12-09"})
+        event["body"] = json.dumps({"lat": -33.45, "lon": -70.66, "day": "2026-12-09"})
         start = time.monotonic()
         with patch.dict(
             os.environ,
@@ -335,6 +353,107 @@ class TestConsultaHandler(unittest.TestCase):
         self.assertLess(elapsed, 0.4)
         self.assertEqual(resp["statusCode"], 503)
         self.assertEqual(json.loads(resp["body"])["error"], "INSUFFICIENT_SOURCES")
+
+    def test_invalid_locations_return_400(self) -> None:
+        bad_bodies = (
+            {"lat": 95.0, "lon": -70.0},
+            {"lat": -33.4, "lon": 181.0},
+            {"lat": True, "lon": -70.0},
+            {"lat": -33.4},
+        )
+        for payload in bad_bodies:
+            event = _iam_event()
+            event["body"] = json.dumps(payload)
+            resp = consulta_handler.lambda_handler(event, None)
+            self.assertEqual(resp["statusCode"], 400)
+            self.assertEqual(json.loads(resp["body"])["error"], "INVALID_LOCATION")
+
+        # Live mode requires lat and lon
+        event_live = _iam_event()
+        event_live["body"] = json.dumps({"day": "2026-12-09"})
+        with patch.dict(os.environ, {"WEATHER_ADAPTER": "live"}, clear=False):
+            resp_live = consulta_handler.lambda_handler(event_live, None)
+        self.assertEqual(resp_live["statusCode"], 400)
+        self.assertEqual(json.loads(resp_live["body"])["error"], "INVALID_LOCATION")
+
+    def test_target_time_validation_and_timezone_conversion(self) -> None:
+        # Naive timestamp rejected
+        event_naive = _iam_event()
+        event_naive["body"] = json.dumps({"target_time_utc": "2026-12-09T22:00:00"})
+        resp_naive = consulta_handler.lambda_handler(event_naive, None)
+        self.assertEqual(resp_naive["statusCode"], 400)
+        self.assertEqual(json.loads(resp_naive["body"])["error"], "INVALID_TARGET_TIME")
+
+        # Mismatched day vs target_time_utc rejected
+        event_mismatch = _iam_event()
+        event_mismatch["body"] = json.dumps(
+            {"day": "2026-12-09", "target_time_utc": "2026-12-09T22:30:00-03:00"}
+        )
+        resp_mismatch = consulta_handler.lambda_handler(event_mismatch, None)
+        self.assertEqual(resp_mismatch["statusCode"], 400)
+
+        # -03:00 crossing midnight converts to 2026-12-10T01:00:00Z
+        s3_mock = MagicMock()
+        ddb_mock = MagicMock()
+        event_tz = _iam_event()
+        event_tz["body"] = json.dumps({"target_time_utc": "2026-12-09T22:30:00-03:00"})
+        with patch.object(
+            consulta_handler,
+            "_build_aws_client",
+            side_effect=lambda s: s3_mock if s == "s3" else ddb_mock,
+        ):
+            resp_tz = consulta_handler.lambda_handler(event_tz, None)
+        self.assertEqual(resp_tz["statusCode"], 200)
+        body_tz = json.loads(resp_tz["body"])
+        self.assertEqual(body_tz["day"], "2026-12-10")
+        self.assertEqual(body_tz["target_time_utc"], "2026-12-10T01:00:00Z")
+        self.assertLessEqual(len(json.dumps(body_tz["summary"]).encode("utf-8")), 1024)
+
+    def test_test_controls_disabled_outside_fixture(self) -> None:
+        for payload in (
+            {"lat": -33.4, "lon": -70.6, "case": "A"},
+            {"lat": -33.4, "lon": -70.6, "fail_sources": "source_1"},
+        ):
+            event = _iam_event()
+            event["body"] = json.dumps(payload)
+            with patch.dict(os.environ, {"WEATHER_ADAPTER": "live"}, clear=False):
+                resp = consulta_handler.lambda_handler(event, None)
+            self.assertEqual(resp["statusCode"], 400)
+            self.assertEqual(json.loads(resp["body"])["error"], "TEST_CONTROLS_DISABLED")
+
+    def test_non_finite_temp_and_missing_hour_mark_source_invalid(self) -> None:
+        with self.assertRaises(ValueError):
+            consulta_handler._validate_temperature(float("nan"), "source_1")
+        with self.assertRaises(ValueError):
+            consulta_handler._validate_temperature(200.0, "source_1")
+
+        # Hourly payload missing requested hour raises ValueError
+        hourly_payload = {
+            "hourly": {
+                "time": ["2026-12-09T14:00Z", "2026-12-09T16:00Z"],
+                "temperature_2m": [19.0, 21.0],
+            }
+        }
+        with self.assertRaises(ValueError):
+            consulta_handler._extract_temperature_for_hour(
+                hourly_payload, "source_1", "2026-12-09T15:00:00Z"
+            )
+        self.assertEqual(
+            consulta_handler._extract_temperature_for_hour(
+                hourly_payload, "source_1", "2026-12-09T14:00:00Z"
+            ),
+            19.0,
+        )
+
+    def test_retrieved_at_and_issued_at_never_uses_last_updated_epoch(self) -> None:
+        payload = {"current": {"temperature_2m": 20.0, "last_updated_epoch": 1700000000}}
+        self.assertIsNone(consulta_handler._extract_issued_at_utc(payload))
+        resp, _, _ = self._run_consulta("A", day="2026-12-09")
+        body = json.loads(resp["body"])
+        self.assertTrue(body["retrieved_at_utc"])
+        for reading in body["raw"]["readings"]:
+            self.assertTrue(reading["retrieved_at_utc"])
+            self.assertIsNone(reading["issued_at_utc"])
 
 
 class TestReporteHandler(unittest.TestCase):

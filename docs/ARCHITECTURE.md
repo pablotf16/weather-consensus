@@ -13,17 +13,22 @@
 
 ### `POST /consultas`
 
-**Body (JSON opcional):**
+**Body (JSON):**
 ```json
 {
+  "lat": -33.4489,
+  "lon": -70.6693,
+  "target_time_utc": "2026-12-09T15:00:00Z",
   "case": "A",
   "day": "2026-12-09",
   "fail_sources": "source_1"
 }
 ```
-- `case`: `"A"`, `"B"` o `"C"` (por defecto `"A"`).
-- `day`: fecha `YYYY-MM-DD` (por defecto fecha UTC actual).
-- `fail_sources`: opcional, lista o string separado por comas para simular fallos en modo `fixture`.
+- `lat` y `lon`: coordenadas finitas (`-90 <= lat <= 90`, `-180 <= lon <= 180`). Obligatorias en modo `live`; opcionales en `fixture` (por defecto Santiago `-33.4489, -70.6693`).
+- `target_time_utc`: timestamp ISO-8601 con zona horaria (`Z` u offset, nunca naive); se normaliza a la hora UTC (`YYYY-MM-DDTHH:00:00Z`). Si también se envía `day`, ambos deben coincidir en la fecha UTC.
+- `case` y `fail_sources`: controles de prueba **solo permitidos en `WEATHER_ADAPTER=fixture`** (en modo `live` devuelven HTTP `400 TEST_CONTROLS_DISABLED`).
+- **Validación física por fuente:** solo se aceptan temperaturas finitas en `[-90.0, 65.0]` °C y que contengan la hora objetivo solicitada (cuando el proveedor entrega serie horaria).
+- **Metadatos temporales:** cada lectura registra `retrieved_at_utc` (momento de obtención) e `issued_at_utc` (`null` si el proveedor no entrega fecha de emisión del pronóstico).
 
 **Respuesta HTTP `200` (consenso válido, `>= 2` fuentes):**
 ```json

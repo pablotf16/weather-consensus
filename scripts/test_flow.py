@@ -318,6 +318,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Require exactly the A/B/C report (3 records, average range 4.67, ratio 0.6667); use an isolated day",
     )
+    parser.add_argument("--lat", type=float, default=None, help="Latitude (-90 to 90)")
+    parser.add_argument("--lon", type=float, default=None, help="Longitude (-180 to 180)")
+    parser.add_argument(
+        "--target-time-utc",
+        default="",
+        help="Optional target hour in ISO-8601 UTC/offset format (e.g. 2026-12-15T15:00:00Z)",
+    )
     return parser.parse_args(argv)
 
 
@@ -372,6 +379,11 @@ def main(argv: list[str] | None = None) -> int:
         payload: dict[str, Any] = {"case": case_upper, "day": args.day}
         if args.fail_sources:
             payload["fail_sources"] = args.fail_sources
+        if args.lat is not None and args.lon is not None:
+            payload["lat"] = args.lat
+            payload["lon"] = args.lon
+        if args.target_time_utc:
+            payload["target_time_utc"] = args.target_time_utc
 
         url = f"{api_endpoint}/consultas"
         status, body, latency_ms = signed_request(
@@ -416,6 +428,18 @@ def main(argv: list[str] | None = None) -> int:
                         f"got ({summary.get('median_c')}, {summary.get('range_c')}, {summary.get('within_threshold')})"
                     )
                     all_ok = False
+            if summary and len(json.dumps(summary).encode("utf-8")) > 1024:
+                print("[FAIL] DynamoDB summary exceeds 1024 bytes")
+                all_ok = False
+            raw = body.get("raw")
+            if isinstance(raw, dict):
+                if not raw.get("retrieved_at_utc"):
+                    print("[FAIL] Missing raw.retrieved_at_utc")
+                    all_ok = False
+                for reading in raw.get("readings") or []:
+                    if not reading.get("retrieved_at_utc") or "issued_at_utc" not in reading:
+                        print("[FAIL] Reading missing retrieved_at_utc or issued_at_utc key")
+                        all_ok = False
 
             if not args.skip_verify and s3_client and ddb_client:
                 if not bucket:
