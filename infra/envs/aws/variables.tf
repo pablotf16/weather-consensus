@@ -1,0 +1,29 @@
+variable "aws_region" {
+  description = "AWS region for deployment"
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "bucket_name" {
+  description = "Globally unique private S3 bucket name in AWS"
+  type        = string
+  default     = "wc-data-aws-tics400"
+}
+
+variable "ddb_table_name" {
+  description = "DynamoDB table name in AWS"
+  type        = string
+  default     = "wc-results"
+}
+
+variable "weather_adapter" {
+  description = "Weather adapter mode (fixture or live)"
+  type        = string
+  default     = "fixture"
+}
+
+variable "fail_sources" {
+  description = "Comma-separated list of sources to simulate failure"
+  type        = string
+  default     = ""
+}
