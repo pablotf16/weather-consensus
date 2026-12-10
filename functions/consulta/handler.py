@@ -183,15 +183,11 @@ def _parse_location(body: dict[str, Any], adapter: str) -> tuple[float, float]:
     if type(lat) not in (int, float) or type(lon) not in (int, float):
         raise ValueError("lat and lon must be finite numbers")
 
-    lat_f = float(lat)
-    lon_f = float(lon)
-    if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
-        raise ValueError("lat and lon must be finite numbers")
-    if not (-90.0 <= lat_f <= 90.0):
+    if not (-90.0 <= lat <= 90.0):
         raise ValueError("lat must be between -90 and 90")
-    if not (-180.0 <= lon_f <= 180.0):
+    if not (-180.0 <= lon <= 180.0):
         raise ValueError("lon must be between -180 and 180")
-    return round(lat_f, 4), round(lon_f, 4)
+    return round(float(lat), 4), round(float(lon), 4)
 
 
 def _parse_iso_aware_utc(raw_ts: str) -> datetime:
@@ -334,6 +330,7 @@ def _extract_temperature_for_hour(
     target_hour_utc: str,
 ) -> float:
     """Extract temperature matching target_hour_utc from hourly arrays or direct payloads."""
+    target_time = _parse_iso_aware_utc(target_hour_utc)
     if isinstance(data.get("hourly"), dict):
         hourly = data["hourly"]
         times = hourly.get("time") or []
@@ -341,34 +338,33 @@ def _extract_temperature_for_hour(
         for raw_ts, raw_temp in zip(times, temps):
             try:
                 ts_str = str(raw_ts)
-                if "T" in ts_str and "+" not in ts_str and not ts_str.endswith("Z"):
+                if "T" in ts_str and not re.search(r"(?:Z|[+-]\d{2}:\d{2})$", ts_str):
                     ts_str += "Z"
-                hour_str = _parse_iso_aware_utc(ts_str).replace(
-                    minute=0, second=0, microsecond=0
-                ).strftime("%Y-%m-%dT%H:00:00Z")
+                valid_time = _parse_iso_aware_utc(ts_str)
             except ValueError:
                 continue
-            if hour_str == target_hour_utc:
+            if valid_time == target_time:
                 return _validate_temperature(raw_temp, source_key)
         raise ValueError(f"Requested hour {target_hour_utc} not available in {source_key}")
 
     if isinstance(data.get("hourly_temperatures_c"), dict):
         for raw_ts, raw_temp in data["hourly_temperatures_c"].items():
             try:
-                hour_str = _parse_iso_aware_utc(str(raw_ts)).replace(
-                    minute=0, second=0, microsecond=0
-                ).strftime("%Y-%m-%dT%H:00:00Z")
+                valid_time = _parse_iso_aware_utc(str(raw_ts))
             except ValueError:
                 continue
-            if hour_str == target_hour_utc:
+            if valid_time == target_time:
                 return _validate_temperature(raw_temp, source_key)
         raise ValueError(f"Requested hour {target_hour_utc} not available in {source_key}")
 
-    if "temperature_c" in data:
-        return _validate_temperature(data["temperature_c"], source_key)
-
-    if isinstance(data.get("current"), dict) and "temperature_2m" in data["current"]:
-        return _validate_temperature(data["current"]["temperature_2m"], source_key)
+    if "temperature_c" in data or (
+        isinstance(data.get("current"), dict) and "temperature_2m" in data["current"]
+    ):
+        valid_time = _parse_iso_aware_utc(data.get("target_time_utc"))
+        if valid_time != target_time:
+            raise ValueError(f"Requested hour {target_hour_utc} not available in {source_key}")
+        value = data["temperature_c"] if "temperature_c" in data else data["current"]["temperature_2m"]
+        return _validate_temperature(value, source_key)
 
     raise ValueError(f"Unsupported payload format from {source_key}")
 
