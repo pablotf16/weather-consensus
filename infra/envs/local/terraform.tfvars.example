@@ -1,0 +1,5 @@
+# Copiar a terraform.tfvars; ese archivo está excluido de Git.
+# Para usar APIs reales, cambiar a "providers" e ingresar una clave propia.
+weather_adapter    = "fixture"
+weatherapi_api_key = ""
+metno_user_agent   = "WeatherConsensus/1.0 (https://github.com/pablotf16/weather-consensus)"

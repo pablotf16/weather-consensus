@@ -90,6 +90,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 ### 3. Desplegar infraestructura local con Terraform
+Para consultar los proveedores reales desde MiniStack, copia `infra/envs/local/terraform.tfvars.example` a `infra/envs/local/terraform.tfvars`, selecciona `weather_adapter = "providers"` y configura `weatherapi_api_key` y `metno_user_agent`. La clave se pasa al módulo como variable sensible; no compartas el archivo de variables, el estado ni los planes de Terraform. El modo `fixture` permite ejecutar las pruebas sin clave ni consultas externas.
+
 ```bash
 terraform -chdir=infra fmt -check -recursive
 terraform -chdir=infra/envs/local init

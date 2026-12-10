@@ -48,6 +48,7 @@ MIN_TEMP_C = -90.0
 MAX_TEMP_C = 65.0
 METNO_USER_AGENT_DEFAULT = "WeatherConsensus/1.0 (https://github.com/pablotf16/weather-consensus)"
 METNO_DEFAULT_CACHE_TTL_SECONDS = 1800
+METNO_CACHE_IO_TIMEOUT_SECONDS = 0.1
 
 
 class TenantAuthorizationError(Exception):
@@ -58,7 +59,7 @@ class TenantConfigError(Exception):
     """Raised when TENANT_MAP_JSON configuration is invalid."""
 
 
-def _build_aws_client(service_name: str) -> Any:
+def _build_aws_client(service_name: str, *, timeout_seconds: float | None = None) -> Any:
     """Create a boto3 client with optional local MiniStack endpoint and path-style S3."""
     import boto3
     from botocore.config import Config
@@ -70,6 +71,13 @@ def _build_aws_client(service_name: str) -> Any:
         kwargs["endpoint_url"] = endpoint_url
     if service_name == "s3" and endpoint_url:
         kwargs["config"] = Config(s3={"addressing_style": "path"})
+    if timeout_seconds is not None:
+        config = kwargs.get("config", Config())
+        kwargs["config"] = config.merge(Config(
+            connect_timeout=timeout_seconds,
+            read_timeout=timeout_seconds,
+            retries={"total_max_attempts": 1},
+        ))
     return boto3.client(service_name, **kwargs)
 
 
@@ -404,26 +412,26 @@ def _fetch_live_source(
 
 
 def _parse_http_cache_expiry(headers: Any, now_epoch: int) -> int:
-    """Compute cache expiration epoch from Expires or Cache-Control headers."""
+    """Honor explicit freshness, including immediately stale responses."""
     if headers is None:
         return now_epoch + METNO_DEFAULT_CACHE_TTL_SECONDS
+    cache_control = str(headers.get("Cache-Control") or "")
+    match = re.search(r'(?:^|,)\s*max-age\s*=\s*"?(\d+)"?', cache_control, re.IGNORECASE)
+    if match:
+        try:
+            age = max(0, int(headers.get("Age") or "0"))
+        except (ValueError, TypeError):
+            age = 0
+        return now_epoch + max(0, int(match.group(1)) - age)
     expires_raw = headers.get("Expires")
     if expires_raw:
         try:
             dt = parsedate_to_datetime(str(expires_raw))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            exp = int(dt.timestamp())
-            if exp > now_epoch:
-                return exp
-        except Exception:
-            pass
-    cache_control = str(headers.get("Cache-Control") or "")
-    match = re.search(r"max-age=(\d+)", cache_control)
-    if match:
-        max_age = int(match.group(1))
-        if max_age > 0:
-            return now_epoch + max_age
+            return int(dt.timestamp())
+        except (ValueError, TypeError, OverflowError):
+            return now_epoch
     return now_epoch + METNO_DEFAULT_CACHE_TTL_SECONDS
 
 
@@ -482,10 +490,16 @@ def _fetch_met_norway(
 
     if table_name:
         try:
-            ddb_client = _build_aws_client("dynamodb")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("MET Norway source deadline exceeded")
+            ddb_client = _build_aws_client(
+                "dynamodb", timeout_seconds=min(METNO_CACHE_IO_TIMEOUT_SECONDS, remaining / 2),
+            )
             res = ddb_client.get_item(
                 TableName=table_name,
                 Key={"PK": {"S": cache_pk}, "SK": {"S": cache_sk}},
+                ConsistentRead=True,
             )
             cached_item = res.get("Item") or {}
         except Exception as exc:
@@ -527,7 +541,9 @@ def _fetch_met_norway(
     if cached_etag:
         headers["If-None-Match"] = cached_etag
 
-    remaining = max(0.05, deadline - time.monotonic())
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("MET Norway source deadline exceeded")
     req = urllib.request.Request(f"{base_url}?{query}", headers=headers)
     hourly_map: dict[str, float] = {}
     issued_at_utc: str | None = cached_issued
@@ -575,7 +591,18 @@ def _fetch_met_norway(
         else:
             raise
 
-    if ddb_client is not None and hourly_map:
+    temp = _extract_temperature_for_hour(
+        {"hourly_temperatures_c": hourly_map}, "source_2", target_hour_utc
+    )
+    reading = {
+        "source": "source_2",
+        "provider": "met_norway",
+        "temperature_c": temp,
+        "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
+        "issued_at_utc": issued_at_utc,
+        "cache_hit": cache_hit,
+    }
+    if ddb_client is not None:
         cache_item: dict[str, Any] = {
             "PK": {"S": cache_pk},
             "SK": {"S": cache_sk},
@@ -589,22 +616,9 @@ def _fetch_met_norway(
             cache_item["last_modified"] = {"S": new_last_mod}
         if new_etag:
             cache_item["etag"] = {"S": new_etag}
-        try:
-            ddb_client.put_item(TableName=table_name, Item=cache_item)
-        except Exception as exc:
-            logger.warning("MET Norway cache write failed: %s", exc)
-
-    temp = _extract_temperature_for_hour(
-        {"hourly_temperatures_c": hourly_map}, "source_2", target_hour_utc
-    )
-    return {
-        "source": "source_2",
-        "provider": "met_norway",
-        "temperature_c": temp,
-        "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
-        "issued_at_utc": issued_at_utc,
-        "cache_hit": cache_hit,
-    }
+        # Persist synchronously after source collection, so cache latency cannot discard this reading.
+        reading["_cache_update"] = {"TableName": table_name, "Item": cache_item}
+    return reading
 
 
 def _fetch_weatherapi(
@@ -677,6 +691,7 @@ def _query_sources_parallel(
     deadline = time.monotonic() + timeout_seconds
     readings: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
+    cache_updates: list[dict[str, Any]] = []
 
     executor = ThreadPoolExecutor(max_workers=len(SOURCE_KEYS))
     try:
@@ -711,7 +726,11 @@ def _query_sources_parallel(
         for fut in done:
             source_key = future_to_source[fut]
             try:
-                readings.append(fut.result())
+                reading = fut.result()
+                cache_update = reading.pop("_cache_update", None)
+                if cache_update is not None:
+                    cache_updates.append(cache_update)
+                readings.append(reading)
             except Exception as exc:
                 errors.append({"source": source_key, "error": str(exc)})
 
@@ -723,6 +742,15 @@ def _query_sources_parallel(
             )
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+
+    for cache_update in cache_updates:
+        try:
+            cache_client = _build_aws_client(
+                "dynamodb", timeout_seconds=METNO_CACHE_IO_TIMEOUT_SECONDS,
+            )
+            cache_client.put_item(**cache_update)
+        except Exception as exc:
+            logger.warning("MET Norway cache write failed: %s", exc)
 
     return readings, errors
 
