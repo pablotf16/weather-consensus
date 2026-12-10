@@ -117,6 +117,9 @@ Para comprobar un despliegue configurado en modo `live`, usa `scripts/test_flow.
   - **Sort Key (`SK`, String):** `FORECAST`
   - **Atributos:** `hourly_temps_json`, `expires_at_epoch`, `issued_at_utc`, `last_modified`, `etag`, `ttl`.
   - La aplicación siempre valida `expires_at_epoch > now` al leer (no depende únicamente del borrado asíncrono del TTL de DynamoDB) y usa `If-Modified-Since` / `If-None-Match` (`304 Not Modified`) cuando la entrada caduca.
+  - `max-age` tiene precedencia sobre `Expires` y se descuenta `Age`. Un vencimiento pasado o `max-age=0` no se reemplaza por los 30 minutos predeterminados; ese plazo se usa si no hay información de vencimiento.
+  - Las lecturas de caché son consistentes, sin reintentos y con timeouts de conexión y lectura de como máximo 100 ms, ajustados al presupuesto restante. Si ese presupuesto ya terminó, no se inicia una nueva llamada HTTP a MET Norway.
+  - El pronóstico válido se recoge antes de escribir la caché. La escritura opcional se realiza de forma síncrona después de recoger las fuentes, con timeouts de conexión y lectura de 100 ms y sin reintentos; sus fallos no invalidan la temperatura obtenida. Ese tiempo se suma al de la respuesta completa. S3 y el resumen DynamoDB siguen siendo obligatorios para devolver HTTP 200.
 
 ---
 

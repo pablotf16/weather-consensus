@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -596,7 +597,7 @@ class TestConsultaHandler(unittest.TestCase):
                 with patch.object(
                     consulta_handler,
                     "_build_aws_client",
-                    side_effect=lambda s: s3_mock if s == "s3" else ddb_mock,
+                    side_effect=lambda s, **kwargs: s3_mock if s == "s3" else ddb_mock,
                 ):
                     resp = consulta_handler.lambda_handler(event, None)
 
@@ -661,7 +662,90 @@ class TestConsultaHandler(unittest.TestCase):
         )
         self.assertTrue(res_304["cache_hit"])
         self.assertEqual(res_304["temperature_c"], 19.5)
-        ddb_mock.put_item.assert_called_once()
+        ddb_mock.put_item.assert_not_called()
+        self.assertEqual(res_304["_cache_update"]["TableName"], "wc-results")
+        self.assertEqual(res_304["_cache_update"]["Item"]["hourly_temps_json"]["S"], json.dumps({target: 19.5}))
+
+    def test_explicit_cache_expiry_is_never_replaced_by_default(self) -> None:
+        now = int(datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp())
+        cases = (
+            (None, now + 1800),
+            ({}, now + 1800),
+            ({"Expires": "Thu, 10 Dec 2026 00:10:00 GMT"}, now + 600),
+            ({"Expires": "Wed, 09 Dec 2026 23:59:00 GMT"}, now - 60),
+            ({"Expires": "0"}, now),
+            ({"Cache-Control": "max-age=0"}, now),
+            ({"Expires": "Thu, 10 Dec 2026 00:10:00 GMT", "Cache-Control": "max-age=0"}, now),
+            ({"Cache-Control": "public, max-age=600", "Age": "100"}, now + 500),
+            ({"Cache-Control": "max-age=600", "Age": "700"}, now),
+        )
+        for headers, expected in cases:
+            with self.subTest(headers=headers):
+                self.assertEqual(consulta_handler._parse_http_cache_expiry(headers, now), expected)
+
+    def test_cache_clients_have_short_timeouts_without_retries(self) -> None:
+        with patch("boto3.client") as client:
+            consulta_handler._build_aws_client("dynamodb", timeout_seconds=0.05)
+        config = client.call_args.kwargs["config"]
+        self.assertEqual(config.connect_timeout, 0.05)
+        self.assertEqual(config.read_timeout, 0.05)
+        self.assertEqual(config.retries["total_max_attempts"], 1)
+
+    def test_expired_deadline_does_not_launch_met_norway_request(self) -> None:
+        ddb_mock = MagicMock()
+        def slow_read(**kwargs):
+            time.sleep(0.06)
+            return {}
+        ddb_mock.get_item.side_effect = slow_read
+        with patch.object(consulta_handler, "_build_aws_client", return_value=ddb_mock), patch.object(
+            consulta_handler.urllib.request, "urlopen",
+        ) as request:
+            with self.assertRaises(TimeoutError):
+                consulta_handler._fetch_met_norway(
+                    -33.4, -70.6, time.monotonic() + 0.02, "2026-12-10T15:00:00Z", "wc-results",
+                )
+        request.assert_not_called()
+        self.assertTrue(ddb_mock.get_item.call_args.kwargs["ConsistentRead"])
+
+    def test_slow_or_failed_cache_write_does_not_discard_met_forecast(self) -> None:
+        target = "2026-12-10T15:00:00Z"
+        for failure_mode in ("slow", "failed"):
+            s3_mock, ddb_mock = MagicMock(), MagicMock()
+            ddb_mock.get_item.return_value = {}
+            def put_item(**kwargs):
+                if kwargs["Item"]["PK"]["S"].startswith("CACHE#"):
+                    if failure_mode == "failed":
+                        raise RuntimeError("Cache unavailable")
+                    time.sleep(0.25)
+            ddb_mock.put_item.side_effect = put_item
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps({"properties": {
+                "timeseries": [{"time": target, "data": {"instant": {"details": {"air_temperature": 20.0}}}}],
+            }}).encode()
+            response.__enter__.return_value.headers = {"Cache-Control": "max-age=600"}
+            other_reading = {"source": "source_1", "provider": "open_meteo_gfs", "temperature_c": 18.0,
+                             "retrieved_at_utc": target, "issued_at_utc": None}
+            event = _iam_event()
+            event["body"] = json.dumps({"lat": -33.4, "lon": -70.6, "target_time_utc": target})
+            with patch.dict(os.environ, {"WEATHER_ADAPTER": "providers", "SOURCE_TIMEOUT_SECONDS": "0.15"}), patch.object(
+                consulta_handler, "_build_aws_client", side_effect=lambda s, **kw: s3_mock if s == "s3" else ddb_mock,
+            ) as client, patch.object(consulta_handler.urllib.request, "urlopen", return_value=response), patch.object(
+                consulta_handler, "_fetch_open_meteo", return_value=other_reading,
+            ), patch.object(consulta_handler, "_fetch_weatherapi", side_effect=RuntimeError("WeatherAPI unavailable")):
+                result = consulta_handler.lambda_handler(event, None)
+            with self.subTest(failure_mode=failure_mode):
+                self.assertEqual(result["statusCode"], 200)
+                body = json.loads(result["body"])
+                self.assertEqual(body["summary"]["sources_valid"], 2)
+                self.assertTrue(body["summary"]["partial_coverage"])
+                self.assertEqual(body["summary"]["median_c"], 19.0)
+                self.assertNotIn("_cache_update", result["body"])
+                self.assertNotIn("_cache_update", s3_mock.put_object.call_args.kwargs["Body"].decode())
+                s3_mock.put_object.assert_called_once()
+                self.assertEqual(ddb_mock.put_item.call_count, 2)
+                cache_calls = [call for call in client.call_args_list if "timeout_seconds" in call.kwargs]
+                self.assertEqual(len(cache_calls), 2)
+                self.assertTrue(all(0 < call.kwargs["timeout_seconds"] <= 0.1 for call in cache_calls))
 
 
 class TestReporteHandler(unittest.TestCase):
