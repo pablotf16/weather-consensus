@@ -23,6 +23,12 @@ logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 
 DAY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TENANT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+IAM_PRINCIPAL_PATTERN = re.compile(
+    r"arn:aws(?:-[a-z0-9-]+)?:iam::[0-9]{12}:(?:root|(?:user|role)/[A-Za-z0-9_+=,.@/-]+)"
+)
+STS_PRINCIPAL_PATTERN = re.compile(
+    r"arn:aws(?:-[a-z0-9-]+)?:sts::[0-9]{12}:assumed-role/[A-Za-z0-9_+=,.@-]+/[A-Za-z0-9_+=,.@-]+"
+)
 CONSENSUS_THRESHOLD_C = 3.0
 QUERY_LIMIT = 100
 
@@ -61,7 +67,7 @@ def _json_response(status_code: int, payload: dict[str, Any]) -> dict[str, Any]:
 
 def _validate_tenant_id(tenant_id: str) -> str:
     """Validate explicit tenant identifier without lossy normalization."""
-    if not isinstance(tenant_id, str) or not TENANT_ID_PATTERN.match(tenant_id):
+    if not isinstance(tenant_id, str) or not TENANT_ID_PATTERN.fullmatch(tenant_id):
         raise TenantAuthorizationError(
             "Tenant identifier must match ^[a-z0-9][a-z0-9_-]{0,63}$"
         )
@@ -77,7 +83,25 @@ def _load_tenant_map() -> dict[str, str]:
         raise TenantConfigError(f"Invalid TENANT_MAP_JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise TenantConfigError("TENANT_MAP_JSON must be a JSON object")
-    return {str(k): str(v) for k, v in parsed.items()}
+    tenant_map: dict[str, str] = {}
+    for principal, tenant_id in parsed.items():
+        if not (IAM_PRINCIPAL_PATTERN.fullmatch(principal) or STS_PRINCIPAL_PATTERN.fullmatch(principal)):
+            raise TenantConfigError("Tenant map keys must be IAM ARNs or full STS session ARNs")
+        try:
+            _validate_tenant_id(tenant_id)
+        except TenantAuthorizationError as exc:
+            raise TenantConfigError(f"Invalid tenant ID for {principal}") from exc
+        keys = [principal]
+        if ":iam::" in principal and ":role/" in principal:
+            _, partition, _, _, account, resource = principal.split(":", 5)
+            role_name = resource.rsplit("/", 1)[-1]
+            # STS session ARNs omit the IAM role path; role names are unique per account.
+            keys.append(f"arn:{partition}:sts::{account}:assumed-role/{role_name}")
+        for key in keys:
+            if key in tenant_map and tenant_map[key] != tenant_id:
+                raise TenantConfigError("Conflicting tenant assignments for the same role")
+            tenant_map[key] = tenant_id
+    return tenant_map
 
 
 def resolve_tenant(event: dict[str, Any]) -> str:
@@ -90,15 +114,15 @@ def resolve_tenant(event: dict[str, Any]) -> str:
     )
     if isinstance(iam_ctx, dict):
         user_arn = iam_ctx.get("userArn") or ""
-        if isinstance(user_arn, str) and user_arn:
+        if isinstance(user_arn, str) and (
+            IAM_PRINCIPAL_PATTERN.fullmatch(user_arn) or STS_PRINCIPAL_PATTERN.fullmatch(user_arn)
+        ):
             if user_arn in tenant_map:
                 return _validate_tenant_id(tenant_map[user_arn])
-            if ":assumed-role/" in user_arn:
-                prefix, rest = user_arn.split(":assumed-role/", 1)
-                role_name = rest.split("/", 1)[0]
-                role_arn = f"{prefix}:assumed-role/{role_name}"
-                if role_arn in tenant_map:
-                    return _validate_tenant_id(tenant_map[role_arn])
+            if STS_PRINCIPAL_PATTERN.fullmatch(user_arn):
+                role_key = user_arn.rsplit("/", 1)[0]
+                if role_key in tenant_map:
+                    return tenant_map[role_key]
 
     environment = os.environ.get("ENVIRONMENT", "aws").strip().lower()
     allow_header = os.environ.get("ALLOW_TENANT_HEADER", "false").strip().lower() == "true"

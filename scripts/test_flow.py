@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -208,6 +209,49 @@ def _verify_reporte(s3_client: Any, bucket: str, body: dict[str, Any]) -> bool:
         return False
 
 
+def _check_report(body: dict[str, Any], minimum_count: int, expect_abc: bool) -> bool:
+    """Check report invariants and, optionally, the isolated A/B/C demo results."""
+    required = (
+        "count", "avg_range_c", "within_3c_count", "within_3c_ratio",
+        "partial_coverage_count", "truncated", "s3_report_key",
+    )
+    missing = [key for key in required if key not in body]
+    if missing:
+        print(f"[FAIL] Missing report fields: {missing}")
+        return False
+    for key in ("count", "within_3c_count", "partial_coverage_count"):
+        if type(body[key]) is not int or body[key] < 0:
+            print(f"[FAIL] {key} must be a non-negative integer")
+            return False
+    count = body["count"]
+    if count < minimum_count or any(
+        body[key] > count for key in ("within_3c_count", "partial_coverage_count")
+    ):
+        print("[FAIL] Report counts are inconsistent or below the expected minimum")
+        return False
+    for key in ("avg_range_c", "within_3c_ratio"):
+        value = body[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            print(f"[FAIL] {key} must be a finite non-negative number")
+            return False
+    expected_ratio = round(body["within_3c_count"] / count, 4) if count else 0.0
+    if body["within_3c_ratio"] != expected_ratio or (count == 0 and body["avg_range_c"] != 0):
+        print("[FAIL] Report averages or ratios are inconsistent with its counts")
+        return False
+    if type(body["truncated"]) is not bool or not isinstance(body["s3_report_key"], str) or not body["s3_report_key"]:
+        print("[FAIL] Invalid truncation flag or S3 report key")
+        return False
+    if expect_abc:
+        expected = {
+            "count": 3, "avg_range_c": 4.67, "within_3c_count": 2,
+            "within_3c_ratio": 0.6667, "partial_coverage_count": 0, "truncated": False,
+        }
+        if any(body[key] != value for key, value in expected.items()):
+            print(f"[FAIL] Expected isolated A/B/C report: {expected}")
+            return False
+    return True
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Send SigV4-signed requests to WeatherConsensus API and verify S3/DynamoDB."
@@ -269,6 +313,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Minimum expected record count for GET /reportes (default: 0)",
     )
+    parser.add_argument(
+        "--expect-abc-report",
+        action="store_true",
+        help="Require exactly the A/B/C report (3 records, average range 4.67, ratio 0.6667); use an isolated day",
+    )
     return parser.parse_args(argv)
 
 
@@ -276,6 +325,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if not args.case and not args.report:
         print("Error: specify --case {A,B,C} and/or --report", file=sys.stderr)
+        return 2
+    if args.expect_abc_report and not args.report:
+        print("Error: --expect-abc-report requires --report", file=sys.stderr)
         return 2
 
     tf_outputs = _read_terraform_outputs(args.env)
@@ -400,28 +452,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] Expected HTTP 200 on GET /reportes, got {status}")
             all_ok = False
         else:
-            required_keys = (
-                "count",
-                "avg_range_c",
-                "within_3c_count",
-                "within_3c_ratio",
-                "truncated",
-                "s3_report_key",
-            )
-            missing = [k for k in required_keys if k not in body]
-            if missing:
-                print(f"[FAIL] Missing report fields: {missing}")
-                all_ok = False
-            else:
-                if body["count"] < args.expected_min_count:
-                    print(
-                        f"[FAIL] Expected count >= {args.expected_min_count}, got {body['count']}"
-                    )
-                    all_ok = False
-                ratio = float(body["within_3c_ratio"])
-                if not (0.0 <= ratio <= 1.0):
-                    print(f"[FAIL] Invalid within_3c_ratio: {ratio}")
-                    all_ok = False
+            all_ok = _check_report(body, args.expected_min_count, args.expect_abc_report) and all_ok
 
             if not args.skip_verify and s3_client:
                 if not bucket:

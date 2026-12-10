@@ -2,10 +2,10 @@
 
 ## 1. Decisiones de diseño
 
-1. **Procesamiento síncrono en una sola petición:** `POST /consultas` consulta las 3 fuentes en paralelo usando `ThreadPoolExecutor(max_workers=3)` con timeout de `2.0` segundos por fuente, calcula el consenso, persiste en S3 y DynamoDB, y responde directamente al cliente. Esto elimina colas (SQS/SNS/DLQ) y latencias de procesamiento asíncrono.
+1. **Procesamiento síncrono en una sola petición:** `POST /consultas` consulta las 3 fuentes en paralelo usando `ThreadPoolExecutor(max_workers=3)` con un presupuesto global de espera de `2.0` segundos, calcula el consenso, persiste en S3 y DynamoDB, y responde directamente al cliente. Las escrituras y el inicio de Lambda agregan tiempo; no se promete una respuesta HTTP completa en dos segundos. Los resultados tardíos se descartan y los hilos ya iniciados deben terminar sus operaciones de red acotadas por timeout.
 2. **Sin VPC ni NAT Gateway:** Las Lambdas se ejecutan en la red gestionada de AWS para acceder a S3, DynamoDB y APIs externas sin costos de NAT Gateway ni latencias de ENI.
 3. **Empaquetado ligero:** Las funciones `functions/consulta/handler.py` y `functions/reporte/handler.py` solo usan librería estándar de Python 3.11 y `boto3` (incluido en el runtime Lambda), evitando capas o paquetes externos en los `.zip`.
-4. **Aislamiento multi-tenant por IAM:** El identificador `empresa` se deriva de `event.requestContext.authorizer.iam` (principal IAM de la petición firmada con SigV4), con fallback opcional al header `x-empresa` en pruebas locales sin contexto IAM.
+4. **Aislamiento multi-tenant por IAM:** `event.requestContext.authorizer.iam.userArn` se autoriza mediante el mapa explícito `tenant_map`, que ambas Lambdas reciben como `TENANT_MAP_JSON`. No se normalizan nombres de usuarios para inventar una empresa. Para un rol se configura su ARN IAM estable, con ruta si corresponde; sus sesiones STS se reconocen conservando la partición, la cuenta y el nombre del rol. STS no incluye la ruta del rol y el nombre del rol es único dentro de la cuenta. La asociación completa de una sesión STS configurada manualmente en la variable de entorno solo autoriza esa sesión. Un mapa inválido devuelve HTTP 503; una identidad sin asociación devuelve HTTP 403. Solo en `ENVIRONMENT=local` y con `ALLOW_TENANT_HEADER=true` se permite el header `x-empresa` como alternativa para una identidad sin asociación. El mapa IAM tiene precedencia sobre ese header.
 
 ---
 

@@ -31,5 +31,9 @@ variable "fail_sources" {
 variable "tenant_map" {
   description = "Explicit mapping of IAM principal ARN to authorized tenant ID"
   type        = map(string)
-  default     = {}
+
+  validation {
+    condition     = length(var.tenant_map) > 0
+    error_message = "Configure tenant_map with at least one authorized IAM user or role before deploying to AWS."
+  }
 }

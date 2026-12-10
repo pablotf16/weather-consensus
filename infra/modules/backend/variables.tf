@@ -44,7 +44,7 @@ variable "fail_sources" {
 }
 
 variable "source_timeout_seconds" {
-  description = "Per-source query timeout in seconds"
+  description = "Global source collection deadline in seconds, excluding persistence"
   type        = number
   default     = 2.0
 }
@@ -59,6 +59,15 @@ variable "tenant_map" {
   description = "Explicit mapping of IAM principal ARN to authorized tenant ID"
   type        = map(string)
   default     = {}
+
+  validation {
+    condition = alltrue([
+      for principal, tenant in var.tenant_map :
+      can(regex("^arn:aws(-[a-z0-9-]+)?:iam::[0-9]{12}:(root|(user|role)/[A-Za-z0-9_+=,.@/-]+)$", principal)) &&
+      can(regex("^[a-z0-9][a-z0-9_-]{0,63}$", tenant))
+    ])
+    error_message = "tenant_map must map IAM user, role or root ARNs to tenant IDs of 1-64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit."
+  }
 }
 
 variable "allow_tenant_header" {
