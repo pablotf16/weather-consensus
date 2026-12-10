@@ -1,0 +1,19 @@
+{
+  "case": "B",
+  "description": "Caso B — Consenso estrecho (rango 2 °C)",
+  "unit": "C",
+  "sources": {
+    "source_1": {
+      "provider": "open_meteo",
+      "temperature_c": 18.0
+    },
+    "source_2": {
+      "provider": "weatherapi",
+      "temperature_c": 19.0
+    },
+    "source_3": {
+      "provider": "openweather",
+      "temperature_c": 20.0
+    }
+  }
+}

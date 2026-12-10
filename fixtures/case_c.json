@@ -1,0 +1,19 @@
+{
+  "case": "C",
+  "description": "Caso C — Alta dispersión fuera de consenso (rango 9 °C)",
+  "unit": "C",
+  "sources": {
+    "source_1": {
+      "provider": "open_meteo",
+      "temperature_c": 16.0
+    },
+    "source_2": {
+      "provider": "weatherapi",
+      "temperature_c": 20.0
+    },
+    "source_3": {
+      "provider": "openweather",
+      "temperature_c": 25.0
+    }
+  }
+}

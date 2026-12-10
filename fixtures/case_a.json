@@ -1,0 +1,19 @@
+{
+  "case": "A",
+  "description": "Caso A — Consenso en el límite (rango 3 °C)",
+  "unit": "C",
+  "sources": {
+    "source_1": {
+      "provider": "open_meteo",
+      "temperature_c": 18.0
+    },
+    "source_2": {
+      "provider": "weatherapi",
+      "temperature_c": 20.0
+    },
+    "source_3": {
+      "provider": "openweather",
+      "temperature_c": 21.0
+    }
+  }
+}
