@@ -360,6 +360,12 @@ class TestConsultaHandler(unittest.TestCase):
             {"lat": -33.4, "lon": 181.0},
             {"lat": True, "lon": -70.0},
             {"lat": -33.4},
+            {"lat": 10**400, "lon": -70.0},
+            {"lat": -(10**400), "lon": -70.0},
+            {"lat": -33.4, "lon": 10**400},
+            {"lat": -33.4, "lon": -(10**400)},
+            {"lat": float("nan"), "lon": -70.0},
+            {"lat": -33.4, "lon": float("inf")},
         )
         for payload in bad_bodies:
             event = _iam_event()
@@ -444,6 +450,65 @@ class TestConsultaHandler(unittest.TestCase):
             ),
             19.0,
         )
+
+    def test_direct_temperatures_require_matching_valid_time(self) -> None:
+        target = "2026-12-10T15:00:00Z"
+        for payload in ({"temperature_c": 20.0}, {"current": {"temperature_2m": 20.0}}):
+            for valid_time in (None, "2026-12-09T15:00:00Z", "2026-12-10T15:30:00Z", "2026-12-10T15:00:00"):
+                with self.subTest(payload=payload, valid_time=valid_time):
+                    data = dict(payload, target_time_utc=valid_time)
+                    with self.assertRaises(ValueError):
+                        consulta_handler._extract_temperature_for_hour(data, "source_1", target)
+            for valid_time in (target, "2026-12-10T12:00:00-03:00"):
+                self.assertEqual(consulta_handler._extract_temperature_for_hour(
+                    dict(payload, target_time_utc=valid_time), "source_1", target,
+                ), 20.0)
+
+    def test_hourly_matches_exact_instant_with_utc_or_offsets(self) -> None:
+        target = "2026-12-10T15:00:00Z"
+        for time_value in ("2026-12-10T15:00", target, "2026-12-10T12:00:00-03:00"):
+            data = {"hourly": {"time": [time_value], "temperature_2m": [20.0]}}
+            self.assertEqual(consulta_handler._extract_temperature_for_hour(data, "source_1", target), 20.0)
+        for data in (
+            {"hourly": {"time": ["2026-12-10T15:30Z"], "temperature_2m": [20.0]}},
+            {"hourly_temperatures_c": {"2026-12-10T15:30Z": 20.0}},
+        ):
+            with self.assertRaises(ValueError):
+                consulta_handler._extract_temperature_for_hour(data, "source_1", target)
+
+    def test_live_stale_sources_reduce_coverage_and_prevent_invalid_storage(self) -> None:
+        target = "2026-12-10T15:00:00Z"
+        for stale_count in (1, 2):
+            s3_mock, ddb_mock = MagicMock(), MagicMock()
+            def urlopen(request, timeout):
+                index = int(request.full_url.rsplit("/", 1)[-1])
+                payload = {"temperature_c": 20.0, "target_time_utc": (
+                    "2026-12-09T15:00:00Z" if index <= stale_count else target
+                )}
+                response = MagicMock()
+                response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+                return response
+            event = _iam_event()
+            event["body"] = json.dumps({"lat": -33.4, "lon": -70.6, "target_time_utc": target})
+            env = {"WEATHER_ADAPTER": "live", **{
+                f"SOURCE_{i}_URL": f"https://weather.invalid/{i}" for i in (1, 2, 3)
+            }}
+            with patch.dict(os.environ, env), patch.object(consulta_handler.urllib.request, "urlopen", side_effect=urlopen), patch.object(
+                consulta_handler, "_build_aws_client", side_effect=lambda s: s3_mock if s == "s3" else ddb_mock,
+            ):
+                response = consulta_handler.lambda_handler(event, None)
+            body = json.loads(response["body"])
+            if stale_count == 1:
+                self.assertEqual(response["statusCode"], 200)
+                self.assertEqual(body["summary"]["sources_valid"], 2)
+                self.assertTrue(body["summary"]["partial_coverage"])
+                s3_mock.put_object.assert_called_once()
+                ddb_mock.put_item.assert_called_once()
+            else:
+                self.assertEqual(response["statusCode"], 503)
+                self.assertEqual(body["error"], "INSUFFICIENT_SOURCES")
+                s3_mock.put_object.assert_not_called()
+                ddb_mock.put_item.assert_not_called()
 
     def test_retrieved_at_and_issued_at_never_uses_last_updated_epoch(self) -> None:
         payload = {"current": {"temperature_2m": 20.0, "last_updated_epoch": 1700000000}}

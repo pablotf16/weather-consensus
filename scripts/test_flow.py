@@ -262,10 +262,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="local",
         help="Target environment (default: local)",
     )
-    parser.add_argument(
+    consulta = parser.add_mutually_exclusive_group()
+    consulta.add_argument(
         "--case",
         choices=("A", "B", "C", "a", "b", "c"),
         help="Run POST /consultas for fixture case A, B, or C",
+    )
+    consulta.add_argument(
+        "--live", action="store_true",
+        help="Run POST /consultas without fixture controls; requires --lat and --lon",
     )
     parser.add_argument(
         "--report",
@@ -274,8 +279,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--day",
-        default=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        help="Target day in YYYY-MM-DD format (default: today UTC)",
+        default=None,
+        help="Target day in YYYY-MM-DD format (default: API target time, or today UTC for reports)",
     )
     parser.add_argument(
         "--fail-sources",
@@ -330,12 +335,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if not args.case and not args.report:
-        print("Error: specify --case {A,B,C} and/or --report", file=sys.stderr)
+    if not args.case and not args.live and not args.report:
+        print("Error: specify --case {A,B,C}, --live and/or --report", file=sys.stderr)
         return 2
     if args.expect_abc_report and not args.report:
         print("Error: --expect-abc-report requires --report", file=sys.stderr)
         return 2
+    if (args.lat is None) != (args.lon is None) or (args.live and args.lat is None):
+        print("Error: provide both --lat and --lon; both are required for --live", file=sys.stderr)
+        return 2
+    if args.lat is not None and not (-90 <= args.lat <= 90 and -180 <= args.lon <= 180):
+        print("Error: coordinates must be finite and within latitude/longitude bounds", file=sys.stderr)
+        return 2
+    if args.live and args.fail_sources:
+        print("Error: --fail-sources is only allowed with fixture cases", file=sys.stderr)
+        return 2
+    day = args.day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     tf_outputs = _read_terraform_outputs(args.env)
     api_endpoint = (args.api_endpoint or tf_outputs.get("api_endpoint") or "").rstrip("/")
@@ -365,8 +380,8 @@ def main(argv: list[str] | None = None) -> int:
 
     all_ok = True
 
-    if args.case:
-        case_upper = args.case.upper()
+    if args.case or args.live:
+        case_upper = args.case.upper() if args.case else None
         failed_sources = {
             s.strip().lower() for s in args.fail_sources.split(",") if s.strip()
         }
@@ -376,7 +391,11 @@ def main(argv: list[str] | None = None) -> int:
             else (503 if len(failed_sources) >= 2 else 200)
         )
 
-        payload: dict[str, Any] = {"case": case_upper, "day": args.day}
+        payload: dict[str, Any] = {}
+        if args.case:
+            payload["case"] = case_upper
+        if args.day:
+            payload["day"] = args.day
         if args.fail_sources:
             payload["fail_sources"] = args.fail_sources
         if args.lat is not None and args.lon is not None:
@@ -394,7 +413,8 @@ def main(argv: list[str] | None = None) -> int:
             body_dict=payload,
             tenant_header=args.tenant or None,
         )
-        print(f"=== POST /consultas (case={case_upper}) ===")
+        mode = "live" if args.live else f"case={case_upper}"
+        print(f"=== POST /consultas ({mode}) ===")
         print(f"HTTP Status : {status} (expected {expected_status})")
         print(f"Request ID  : {body.get('request_id', 'N/A')}")
         print(f"Latency     : {latency_ms} ms")
@@ -405,18 +425,22 @@ def main(argv: list[str] | None = None) -> int:
             all_ok = False
         elif status == 200:
             summary = body.get("summary") or {}
+            valid = summary.get("sources_valid")
             expected_valid = 3 - len(failed_sources)
-            if summary.get("sources_valid") != expected_valid:
+            valid_count_ok = type(valid) is int and (
+                2 <= valid <= 3 if args.live else valid == expected_valid
+            )
+            if not valid_count_ok:
                 print(
-                    f"[FAIL] Expected sources_valid={expected_valid}, got {summary.get('sources_valid')}"
+                    f"[FAIL] Invalid sources_valid={valid} for {mode}"
                 )
                 all_ok = False
-            if summary.get("partial_coverage") != (expected_valid < 3):
+            if valid_count_ok and summary.get("partial_coverage") != (valid < 3):
                 print(
-                    f"[FAIL] Expected partial_coverage={expected_valid < 3}, got {summary.get('partial_coverage')}"
+                    f"[FAIL] Expected partial_coverage={valid < 3}, got {summary.get('partial_coverage')}"
                 )
                 all_ok = False
-            if not failed_sources and case_upper in EXPECTED_CASES:
+            if args.case and not failed_sources and case_upper in EXPECTED_CASES:
                 exp_med, exp_rng, exp_thr = EXPECTED_CASES[case_upper]
                 if (
                     summary.get("median_c") != exp_med
@@ -428,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"got ({summary.get('median_c')}, {summary.get('range_c')}, {summary.get('within_threshold')})"
                     )
                     all_ok = False
+            day = body.get("day") or day
             if summary and len(json.dumps(summary).encode("utf-8")) > 1024:
                 print("[FAIL] DynamoDB summary exceeds 1024 bytes")
                 all_ok = False
@@ -457,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
                 all_ok = False
 
     if args.report:
-        query = urllib.parse.urlencode({"day": args.day})
+        query = urllib.parse.urlencode({"day": day})
         url = f"{api_endpoint}/reportes?{query}"
         status, body, latency_ms = signed_request(
             method="GET",
@@ -466,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             region=args.region,
             tenant_header=args.tenant or None,
         )
-        print(f"=== GET /reportes (day={args.day}) ===")
+        print(f"=== GET /reportes (day={day}) ===")
         print(f"HTTP Status : {status} (expected 200)")
         print(f"Request ID  : {body.get('request_id', 'N/A')}")
         print(f"Latency     : {latency_ms} ms")
