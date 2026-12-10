@@ -107,21 +107,44 @@ Para comprobar un despliegue configurado en modo `live`, usa `scripts/test_flow.
 - **Lotes crudos:** `raw/{empresa}/{day}/{request_id}.json`
 - **Reportes diarios:** `reports/{empresa}/{day}/reporte.json`
 
-### DynamoDB (`wc-results`, `PAY_PER_REQUEST`)
-- **Partition Key (`PK`, String):** `TENANT#{empresa}#DAY#{day}`
-- **Sort Key (`SK`, String):** `{request_id}`
-- **Atributos almacenados (resumen `<= 1 KB`):** `empresa`, `day`, `request_id`, `timestamp_utc`, `median_c`, `range_c`, `sources_valid`, `partial_coverage`, `within_threshold`, `s3_raw_key`.
+### DynamoDB (`wc-results`, `PAY_PER_REQUEST`, TTL habilitado en atributo `ttl`)
+- **Consensos:**
+  - **Partition Key (`PK`, String):** `TENANT#{empresa}#DAY#{day}`
+  - **Sort Key (`SK`, String):** `{request_id}`
+  - **Atributos almacenados (resumen `<= 1 KB`):** `empresa`, `day`, `request_id`, `target_time_utc`, `retrieved_at_utc`, `lat`, `lon`, `median_c`, `range_c`, `sources_valid`, `partial_coverage`, `within_threshold`, `s3_raw_key`.
+- **Caché de MET Norway (en la misma tabla):**
+  - **Partition Key (`PK`, String):** `CACHE#metno#{lat:.4f}#{lon:.4f}`
+  - **Sort Key (`SK`, String):** `FORECAST`
+  - **Atributos:** `hourly_temps_json`, `expires_at_epoch`, `issued_at_utc`, `last_modified`, `etag`, `ttl`.
+  - La aplicación siempre valida `expires_at_epoch > now` al leer (no depende únicamente del borrado asíncrono del TTL de DynamoDB) y usa `If-Modified-Since` / `If-None-Match` (`304 Not Modified`) cuando la entrada caduca.
 
 ---
 
-## 4. Matriz de seguridad IAM (Mínimo Privilegio)
+## 4. Proveedores externos, caché y cuotas (`WEATHER_ADAPTER=providers`)
+
+Se consultan **tres proveedores** en paralelo (no se afirma independencia absoluta de modelos numéricos):
+1. **Open-Meteo (`source_1`, `open_meteo_gfs`):** fijado explícitamente al modelo **GFS** (`models=gfs_seamless`). `issued_at_utc = null`.
+2. **MET Norway (`source_2`, `met_norway`):** Locationforecast 2.0 (`compact`). En Chile utiliza ECMWF; obligatorio enviar `User-Agent` identificable y respetar `Expires` mediante caché en DynamoDB. Entrega `issued_at_utc` (`properties.meta.updated_at`).
+3. **WeatherAPI (`source_3`, `weatherapi`):** `forecast.json`. Su documentación no demuestra independencia frente a GFS/ECMWF; se trata como tercer proveedor comercial. `issued_at_utc = null` (no se usa `current.last_updated_epoch`).
+
+| Proveedor | Cuota gratuita / términos | Impacto en escenario normal (~100k/mes) | Impacto en escenario alto (1M/mes) |
+| :--- | :--- | :--- | :--- |
+| **Open-Meteo** | ~300.000 llamadas/mes (uso **no comercial**) | Dentro de cuota no comercial | Requiere licencia/plan comercial |
+| **MET Norway** | Sin cuota fija, exige `User-Agent` y respetar `Expires` | Reducción fuerte de llamadas gracias a caché en DynamoDB | Caché absorbe consultas repetidas por coordenada |
+| **WeatherAPI** | 100.000 llamadas/mes (plan Free) | Al límite o saturado sin caché | Requiere plan pago |
+
+> **Nota de seguridad sobre secretos:** `weatherapi_api_key` está marcada como `sensitive = true` en Terraform para ocultarla en consola, pero persiste en `terraform.tfstate` y archivos `.tfplan`. Nunca compartirlos ni subirlos a Git; en producción se recomienda migrar a SSM Parameter Store (`SecureString`) o Secrets Manager.
+
+---
+
+## 5. Matriz de seguridad IAM (Mínimo Privilegio)
 
 No se utilizan comodines `Action: "*"` ni `Resource: "*"`. Cada Lambda tiene su propio rol y Log Group explícito:
 
 | Rol IAM | Acciones permitidas | Recurso exacto |
 | :--- | :--- | :--- |
 | `wc-{env}-consulta-role` | `s3:PutObject` | `arn:aws:s3:::{bucket}/raw/*` |
-| `wc-{env}-consulta-role` | `dynamodb:PutItem` | `arn:aws:dynamodb:{region}:{account}:table/{table}` |
+| `wc-{env}-consulta-role` | `dynamodb:GetItem`, `dynamodb:PutItem` | `arn:aws:dynamodb:{region}:{account}:table/{table}` |
 | `wc-{env}-consulta-role` | `logs:CreateLogGroup` | `arn:aws:logs:{region}:{account}:log-group:/aws/lambda/wc-{env}-consulta` |
 | `wc-{env}-consulta-role` | `logs:CreateLogStream`, `logs:PutLogEvents` | `arn:aws:logs:{region}:{account}:log-group:/aws/lambda/wc-{env}-consulta:*` |
 | `wc-{env}-reporte-role` | `dynamodb:Query` | `arn:aws:dynamodb:{region}:{account}:table/{table}` |
@@ -133,7 +156,7 @@ Ambas rutas en API Gateway HTTP API (`POST /consultas` y `GET /reportes`) exigen
 
 ---
 
-## 5. Casos de prueba (Fixtures)
+## 6. Casos de prueba (Fixtures)
 
 | Caso | Archivo | Temperaturas (°C) | Mediana esperada | Rango esperado | Cumple umbral `<= 3 °C` |
 | :--- | :--- | :--- | :--- | :--- | :--- |

@@ -61,6 +61,11 @@ resource "aws_dynamodb_table" "results" {
     name = "SK"
     type = "S"
   }
+
+  ttl {
+    attribute_name = "ttl"
+    enabled        = true
+  }
 }
 
 # -----------------------------------------------------------------------------
@@ -107,9 +112,9 @@ data "aws_iam_policy_document" "lambda_consulta" {
   }
 
   statement {
-    sid       = "AllowPutItemDynamoDB"
+    sid       = "AllowPutAndGetCacheDynamoDB"
     effect    = "Allow"
-    actions   = ["dynamodb:PutItem"]
+    actions   = ["dynamodb:GetItem", "dynamodb:PutItem"]
     resources = [aws_dynamodb_table.results.arn]
   }
 
@@ -224,6 +229,8 @@ resource "aws_lambda_function" "consulta" {
         WEATHER_ADAPTER        = var.weather_adapter
         FAIL_SOURCES           = var.fail_sources
         SOURCE_TIMEOUT_SECONDS = tostring(var.source_timeout_seconds)
+        METNO_USER_AGENT       = var.metno_user_agent
+        WEATHERAPI_API_KEY     = var.weatherapi_api_key
       }
     )
   }

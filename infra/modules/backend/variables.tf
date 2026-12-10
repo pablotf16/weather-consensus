@@ -75,3 +75,16 @@ variable "allow_tenant_header" {
   type        = bool
   default     = false
 }
+
+variable "weatherapi_api_key" {
+  description = "API key for WeatherAPI when WEATHER_ADAPTER=providers"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "metno_user_agent" {
+  description = "Identifying User-Agent header required by MET Norway API"
+  type        = string
+  default     = "WeatherConsensus/1.0 (https://github.com/pablotf16/weather-consensus)"
+}

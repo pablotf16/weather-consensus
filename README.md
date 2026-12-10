@@ -164,9 +164,11 @@ Elige una hora cubierta por las fuentes configuradas. Este modo omite los contro
 | `ENVIRONMENT` | Ambas | Entorno de despliegue (`local` o `aws`) | Inyectado por Terraform |
 | `TENANT_MAP_JSON` | Ambas | Asociación explícita de ARN IAM a empresa | Inyectado desde `tenant_map` |
 | `ALLOW_TENANT_HEADER` | Ambas | Alternativa por header, efectiva solo en local | `true` local / `false` AWS |
-| `WEATHER_ADAPTER` | Consulta | Modo de fuentes (`fixture` o `live`) | `fixture` |
+| `WEATHER_ADAPTER` | Consulta | Modo de fuentes (`fixture`, `live` o `providers`) | `fixture` |
 | `FAIL_SOURCES` | Consulta | Fuentes a fallar en modo `fixture` | `""` |
 | `SOURCE_TIMEOUT_SECONDS` | Consulta | Presupuesto global para esperar las tres fuentes, sin incluir persistencia | `2.0` |
+| `METNO_USER_AGENT` | Consulta | Header `User-Agent` obligatorio para MET Norway | `WeatherConsensus/1.0 (...)` |
+| `WEATHERAPI_API_KEY` | Consulta | Clave API de WeatherAPI (`sensitive` en Terraform) | `""` |
 
 ## Outputs de Terraform
 

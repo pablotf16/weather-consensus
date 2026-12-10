@@ -520,6 +520,149 @@ class TestConsultaHandler(unittest.TestCase):
             self.assertTrue(reading["retrieved_at_utc"])
             self.assertIsNone(reading["issued_at_utc"])
 
+    def test_providers_adapter_open_meteo_metno_cache_and_weatherapi(self) -> None:
+        target = "2026-12-10T15:00:00Z"
+        target_epoch = 1796914800  # 2026-12-10T15:00:00Z
+        s3_mock = MagicMock()
+        ddb_mock = MagicMock()
+        ddb_mock.get_item.return_value = {}
+
+        def fake_urlopen(request, timeout):
+            url = request.full_url
+            resp = MagicMock()
+            if "open-meteo.com" in url:
+                self.assertIn("models=gfs_seamless", url)
+                payload = {
+                    "hourly": {
+                        "time": ["2026-12-10T15:00"],
+                        "temperature_2m": [18.5],
+                    }
+                }
+                resp.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+                return resp
+            if "api.met.no" in url:
+                self.assertTrue(request.get_header("User-agent"))
+                payload = {
+                    "properties": {
+                        "meta": {"updated_at": "2026-12-10T12:00:00Z"},
+                        "timeseries": [
+                            {
+                                "time": "2026-12-10T15:00:00Z",
+                                "data": {"instant": {"details": {"air_temperature": 20.0}}},
+                            }
+                        ],
+                    }
+                }
+                mock_ctx = resp.__enter__.return_value
+                mock_ctx.read.return_value = json.dumps(payload).encode()
+                mock_ctx.headers = {
+                    "Expires": "Thu, 10 Dec 2026 16:00:00 GMT",
+                    "Last-Modified": "Thu, 10 Dec 2026 12:00:00 GMT",
+                }
+                return resp
+            if "weatherapi.com" in url:
+                payload = {
+                    "current": {"last_updated_epoch": target_epoch - 3600},
+                    "forecast": {
+                        "forecastday": [
+                            {
+                                "hour": [
+                                    {"time_epoch": target_epoch, "temp_c": 21.5},
+                                ]
+                            }
+                        ]
+                    },
+                }
+                resp.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+                return resp
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        event = _iam_event()
+        event["body"] = json.dumps(
+            {"lat": -33.4489, "lon": -70.6693, "target_time_utc": target}
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "WEATHER_ADAPTER": "providers",
+                "WEATHERAPI_API_KEY": "secret-key",
+                "METNO_USER_AGENT": "WeatherConsensusTest/1.0",
+            },
+            clear=False,
+        ):
+            with patch.object(
+                consulta_handler.urllib.request, "urlopen", side_effect=fake_urlopen
+            ):
+                with patch.object(
+                    consulta_handler,
+                    "_build_aws_client",
+                    side_effect=lambda s: s3_mock if s == "s3" else ddb_mock,
+                ):
+                    resp = consulta_handler.lambda_handler(event, None)
+
+        self.assertEqual(resp["statusCode"], 200)
+        body = json.loads(resp["body"])
+        self.assertEqual(body["summary"]["median_c"], 20.0)
+        self.assertEqual(body["summary"]["range_c"], 3.0)
+        self.assertEqual(body["summary"]["sources_valid"], 3)
+        by_provider = {r["provider"]: r for r in body["raw"]["readings"]}
+        self.assertIsNone(by_provider["open_meteo_gfs"]["issued_at_utc"])
+        self.assertEqual(
+            by_provider["met_norway"]["issued_at_utc"], "2026-12-10T12:00:00+00:00"
+        )
+        self.assertIsNone(by_provider["weatherapi"]["issued_at_utc"])
+        # 2 put_item calls: 1 for MET Norway cache, 1 for consensus summary
+        self.assertEqual(ddb_mock.put_item.call_count, 2)
+
+    def test_met_norway_cache_hit_and_304_revalidation(self) -> None:
+        target = "2026-12-10T15:00:00Z"
+        future_exp = int(time.time()) + 900
+        ddb_mock = MagicMock()
+        ddb_mock.get_item.return_value = {
+            "Item": {
+                "PK": {"S": "CACHE#metno#-33.4489#-70.6693"},
+                "SK": {"S": "FORECAST"},
+                "hourly_temps_json": {"S": json.dumps({target: 19.5})},
+                "expires_at_epoch": {"N": str(future_exp)},
+                "issued_at_utc": {"S": "2026-12-10T12:00:00+00:00"},
+                "last_modified": {"S": "Thu, 10 Dec 2026 12:00:00 GMT"},
+            }
+        }
+        with patch.object(consulta_handler, "_build_aws_client", return_value=ddb_mock):
+            with patch.object(
+                consulta_handler.urllib.request, "urlopen"
+            ) as mock_urlopen:
+                res = consulta_handler._fetch_met_norway(
+                    -33.4489, -70.6693, time.monotonic() + 2.0, target, "wc-results"
+                )
+        self.assertTrue(res["cache_hit"])
+        self.assertEqual(res["temperature_c"], 19.5)
+        mock_urlopen.assert_not_called()
+
+        # Expired cache -> sends If-Modified-Since and handles 304 Not Modified
+        ddb_mock.get_item.return_value["Item"]["expires_at_epoch"]["N"] = "1"
+        err_304 = consulta_handler.urllib.error.HTTPError(
+            "https://api.met.no",
+            304,
+            "Not Modified",
+            {"Cache-Control": "max-age=600"},
+            None,
+        )
+        with patch.object(consulta_handler, "_build_aws_client", return_value=ddb_mock):
+            with patch.object(
+                consulta_handler.urllib.request, "urlopen", side_effect=err_304
+            ) as mock_urlopen:
+                res_304 = consulta_handler._fetch_met_norway(
+                    -33.4489, -70.6693, time.monotonic() + 2.0, target, "wc-results"
+                )
+        sent_req = mock_urlopen.call_args.args[0]
+        self.assertEqual(
+            sent_req.get_header("If-modified-since"), "Thu, 10 Dec 2026 12:00:00 GMT"
+        )
+        self.assertTrue(res_304["cache_hit"])
+        self.assertEqual(res_304["temperature_c"], 19.5)
+        ddb_mock.put_item.assert_called_once()
+
 
 class TestReporteHandler(unittest.TestCase):
     def setUp(self) -> None:
