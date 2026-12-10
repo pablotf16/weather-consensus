@@ -1,0 +1,11 @@
+# Copiar a terraform.tfvars y reemplazar estos ejemplos antes de desplegar.
+bucket_name = "wc-data-aws-reemplazar-por-nombre-unico"
+
+# Identidades del cliente que firma las peticiones, no roles de ejecución Lambda.
+tenant_map = {
+  "arn:aws:iam::123456789012:user/WeatherDemo"        = "empresa-demo"
+  "arn:aws:iam::123456789012:role/team/WeatherClient" = "empresa-demo"
+}
+
+# Las APIs meteorológicas reales todavía están pendientes de integración.
+weather_adapter = "fixture"

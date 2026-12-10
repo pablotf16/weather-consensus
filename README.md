@@ -99,32 +99,41 @@ terraform -chdir=infra/envs/local apply local.tfplan
 ```
 
 ### 4. Ejecutar pruebas End-to-End con firma SigV4
+Para comprobar el agregado exacto A/B/C, elige un día sin registros previos y ejecuta cada caso una sola vez. Usa otro día para las pruebas de fallos: una consulta con cobertura parcial también crea un registro y modificaría el reporte.
+
 ```bash
+DIA_DEMO=2026-12-15
+DIA_FALLOS=2026-12-16
+
 # Casos base (A, B y C)
-python3 scripts/test_flow.py --env local --case A
-python3 scripts/test_flow.py --env local --case B
-python3 scripts/test_flow.py --env local --case C
+python3 scripts/test_flow.py --env local --case A --day "$DIA_DEMO"
+python3 scripts/test_flow.py --env local --case B --day "$DIA_DEMO"
+python3 scripts/test_flow.py --env local --case C --day "$DIA_DEMO"
+
+# Exige 3 registros, rango promedio 4.67 °C y proporción 0.6667
+python3 scripts/test_flow.py --env local --report --day "$DIA_DEMO" --expect-abc-report
 
 # Cobertura parcial (1 fuente falla -> HTTP 200 con partial_coverage=true)
-python3 scripts/test_flow.py --env local --case A --fail-sources source_1
+python3 scripts/test_flow.py --env local --case A --day "$DIA_FALLOS" --fail-sources source_1
 
 # Fallo de consenso (< 2 fuentes válidas -> HTTP 503 con request_id y causa)
-python3 scripts/test_flow.py --env local --case A --fail-sources source_1,source_2
-
-# Reporte diario agregado
-python3 scripts/test_flow.py --env local --report
+python3 scripts/test_flow.py --env local --case A --day "$DIA_FALLOS" --fail-sources source_1,source_2
 ```
 
 ---
 
 ## Guía de despliegue en AWS (`us-east-1`)
 
-Asegúrate de tener credenciales AWS activas (`aws sts get-caller-identity`). Dado que los nombres de buckets S3 son globales, pasa un nombre único con `-var="bucket_name=..."`:
+Asegúrate de tener credenciales AWS activas (`aws sts get-caller-identity`). Copia `infra/envs/aws/terraform.tfvars.example` a `infra/envs/aws/terraform.tfvars` y edita el nombre globalmente único del bucket y `tenant_map` antes de generar el plan. Terraform rechaza un mapa vacío o identificadores de empresa inválidos.
+
+`tenant_map` asocia el ARN completo del usuario o rol IAM **que invoca la API** a una empresa autorizada. Usa el ARN IAM estable del rol, por ejemplo `arn:aws:iam::123456789012:role/team/WeatherClient`; sus sesiones temporales STS se resuelven automáticamente y pueden cambiar de nombre. El rol de ejecución de Lambda es una identidad diferente. Esta asociación no otorga permisos AWS: el cliente también necesita `execute-api:Invoke` sobre las rutas correspondientes.
+
+En AWS una identidad no incluida en el mapa recibe HTTP 403; `x-empresa` no permite elegir otra empresa. En local, el mapa predeterminado asigna el principal raíz del emulador a `local-root`; el header se usa solo como alternativa para identidades sin asociación, con `ALLOW_TENANT_HEADER=true`.
 
 ```bash
 terraform -chdir=infra/envs/aws init
 terraform -chdir=infra/envs/aws validate
-terraform -chdir=infra/envs/aws plan -var="bucket_name=wc-data-aws-tu-sufijo" -out=aws.tfplan
+terraform -chdir=infra/envs/aws plan -out=aws.tfplan
 terraform -chdir=infra/envs/aws apply aws.tfplan
 ```
 
@@ -143,9 +152,12 @@ python3 scripts/test_flow.py --env aws --report
 | `S3_BUCKET` | Ambas | Bucket S3 privado de destino | Inyectado por Terraform |
 | `DDB_TABLE` | Ambas | Tabla DynamoDB de resúmenes | `wc-results` |
 | `AWS_ENDPOINT_URL` | Ambas | Endpoint local (solo en `local`) | `http://localhost:4566` |
+| `ENVIRONMENT` | Ambas | Entorno de despliegue (`local` o `aws`) | Inyectado por Terraform |
+| `TENANT_MAP_JSON` | Ambas | Asociación explícita de ARN IAM a empresa | Inyectado desde `tenant_map` |
+| `ALLOW_TENANT_HEADER` | Ambas | Alternativa por header, efectiva solo en local | `true` local / `false` AWS |
 | `WEATHER_ADAPTER` | Consulta | Modo de fuentes (`fixture` o `live`) | `fixture` |
 | `FAIL_SOURCES` | Consulta | Fuentes a fallar en modo `fixture` | `""` |
-| `SOURCE_TIMEOUT_SECONDS` | Consulta | Timeout por fuente en segundos | `2.0` |
+| `SOURCE_TIMEOUT_SECONDS` | Consulta | Presupuesto global para esperar las tres fuentes, sin incluir persistencia | `2.0` |
 
 ## Outputs de Terraform
 

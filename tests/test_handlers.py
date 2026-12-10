@@ -49,6 +49,83 @@ def _iam_event(user_arn: str = "arn:aws:iam::123456789012:user/acme") -> dict:
     }
 
 
+class TestTenantResolution(unittest.TestCase):
+    def test_iam_role_authorizes_changing_sessions_in_both_handlers(self) -> None:
+        for handler in (consulta_handler, reporte_handler):
+            for role_path in ("WeatherClient", "team/weather/WeatherClient"):
+                for partition in ("aws", "aws-us-gov"):
+                    with self.subTest(handler=handler.__name__, path=role_path, partition=partition):
+                        mapping = {f"arn:{partition}:iam::123456789012:role/{role_path}": "acme"}
+                        with patch.dict(os.environ, {
+                            "ENVIRONMENT": "aws", "ALLOW_TENANT_HEADER": "false",
+                            "TENANT_MAP_JSON": json.dumps(mapping),
+                        }):
+                            for session in ("session-1", "session-2"):
+                                event = _iam_event(
+                                    f"arn:{partition}:sts::123456789012:assumed-role/WeatherClient/{session}"
+                                )
+                                self.assertEqual(handler.resolve_tenant(event), "acme")
+
+    def test_other_account_partition_role_and_missing_session_are_denied(self) -> None:
+        denied = (
+            "arn:aws:sts::999999999999:assumed-role/WeatherClient/session-1",
+            "arn:aws-us-gov:sts::123456789012:assumed-role/WeatherClient/session-1",
+            "arn:aws:sts::123456789012:assumed-role/OtherRole/session-1",
+            "arn:aws:sts::123456789012:assumed-role/WeatherClient",
+        )
+        for handler in (consulta_handler, reporte_handler):
+            with patch.dict(os.environ, {
+                "ENVIRONMENT": "aws", "ALLOW_TENANT_HEADER": "true",
+                "TENANT_MAP_JSON": json.dumps({
+                    "arn:aws:iam::123456789012:role/WeatherClient": "acme",
+                }),
+            }):
+                for principal in denied:
+                    with self.subTest(handler=handler.__name__, principal=principal):
+                        event = _iam_event(principal)
+                        event["headers"] = {"x-empresa": "acme"}
+                        with self.assertRaises(handler.TenantAuthorizationError):
+                            handler.resolve_tenant(event)
+
+    def test_exact_sts_session_mapping_does_not_authorize_other_sessions(self) -> None:
+        principal = "arn:aws:sts::123456789012:assumed-role/WeatherClient/session-1"
+        for handler in (consulta_handler, reporte_handler):
+            with patch.dict(os.environ, {
+                "ENVIRONMENT": "aws", "ALLOW_TENANT_HEADER": "false",
+                "TENANT_MAP_JSON": json.dumps({principal: "acme"}),
+            }):
+                self.assertEqual(handler.resolve_tenant(_iam_event(principal)), "acme")
+                with self.assertRaises(handler.TenantAuthorizationError):
+                    handler.resolve_tenant(_iam_event(principal.replace("session-1", "session-2")))
+
+    def test_invalid_and_conflicting_maps_are_configuration_errors(self) -> None:
+        invalid_maps = (
+            {"not-an-arn": "acme"},
+            {"arn:aws:iam::123456789012:user/acme": 123},
+            {"arn:aws:iam::123456789012:user/acme": "acme\n"},
+            {
+                "arn:aws:iam::123456789012:role/WeatherClient": "acme",
+                "arn:aws:iam::123456789012:role/team/WeatherClient": "other-company",
+            },
+        )
+        for handler in (consulta_handler, reporte_handler):
+            for mapping in invalid_maps:
+                with self.subTest(handler=handler.__name__, mapping=mapping):
+                    with patch.dict(os.environ, {"TENANT_MAP_JSON": json.dumps(mapping)}):
+                        with self.assertRaises(handler.TenantConfigError):
+                            handler.resolve_tenant(_iam_event())
+
+    def test_distinct_users_keep_distinct_tenants_in_both_handlers(self) -> None:
+        mapping = {
+            "arn:aws:iam::123456789012:user/acme.ops": "acme-dot",
+            "arn:aws:iam::123456789012:user/acme-ops": "acme-hyphen",
+        }
+        for handler in (consulta_handler, reporte_handler):
+            with patch.dict(os.environ, {"TENANT_MAP_JSON": json.dumps(mapping)}):
+                for principal, tenant in mapping.items():
+                    self.assertEqual(handler.resolve_tenant(_iam_event(principal)), tenant)
+
+
 class TestConsultaHandler(unittest.TestCase):
     def setUp(self) -> None:
         self.env_patch = patch.dict(

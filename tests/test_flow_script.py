@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -24,6 +25,61 @@ test_flow = _load_test_flow()
 
 
 class TestFlowAssertions(unittest.TestCase):
+    def _report_exit(self, report: dict, expect_abc: bool = False) -> int:
+        argv = ["--env", "local", "--report", "--api-endpoint", "http://fake", "--skip-verify"]
+        if expect_abc:
+            argv.append("--expect-abc-report")
+        with patch.object(test_flow, "signed_request", return_value=(200, report, 10.0)):
+            return test_flow.main(argv)
+
+    def test_abc_report_and_empty_report_pass(self) -> None:
+        report = {
+            "count": 3, "avg_range_c": 4.67, "within_3c_count": 2,
+            "within_3c_ratio": 0.6667, "partial_coverage_count": 0,
+            "truncated": False, "s3_report_key": "reports/acme/day/reporte.json",
+        }
+        self.assertEqual(self._report_exit(report, expect_abc=True), 0)
+        empty = dict(report, count=0, avg_range_c=0, within_3c_count=0, within_3c_ratio=0)
+        self.assertEqual(self._report_exit(empty), 0)
+        self.assertEqual(self._report_exit(empty, expect_abc=True), 1)
+
+    def test_report_rejects_invalid_counts_numbers_and_ratios(self) -> None:
+        report = {
+            "count": 3, "avg_range_c": 4.67, "within_3c_count": 2,
+            "within_3c_ratio": 0.6667, "partial_coverage_count": 0,
+            "truncated": False, "s3_report_key": "reports/acme/day/reporte.json",
+        }
+        changes = (
+            {"within_3c_count": 900, "avg_range_c": -999, "within_3c_ratio": 0.5},
+            {"count": -1}, {"count": True}, {"count": "3"},
+            {"within_3c_count": -1}, {"partial_coverage_count": 4},
+            {"within_3c_ratio": 0.5}, {"within_3c_ratio": math.nan},
+            {"avg_range_c": math.inf}, {"avg_range_c": -1},
+            {"avg_range_c": "invalid"}, {"truncated": "false"}, {"s3_report_key": ""},
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                self.assertEqual(self._report_exit(dict(report, **change)), 1)
+        missing = dict(report)
+        del missing["within_3c_ratio"]
+        self.assertEqual(self._report_exit(missing), 1)
+
+    def test_abc_report_rejects_plausible_but_wrong_aggregate_and_extra_records(self) -> None:
+        report = {
+            "count": 3, "avg_range_c": 4.67, "within_3c_count": 2,
+            "within_3c_ratio": 0.6667, "partial_coverage_count": 0,
+            "truncated": False, "s3_report_key": "reports/acme/day/reporte.json",
+        }
+        changes = (
+            {"avg_range_c": 5.0},
+            {"within_3c_count": 1, "within_3c_ratio": 0.3333},
+            {"count": 4, "within_3c_ratio": 0.5},
+            {"truncated": True}, {"partial_coverage_count": 1},
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                self.assertEqual(self._report_exit(dict(report, **change), expect_abc=True), 1)
+
     def test_fail_two_sources_rejects_403_and_accepts_503(self) -> None:
         argv = [
             "--env",
