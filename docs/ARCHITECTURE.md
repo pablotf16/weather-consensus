@@ -1,0 +1,135 @@
+# Arquitectura y Contratos — WeatherConsensus (Hito 3)
+
+## 1. Decisiones de diseño
+
+1. **Procesamiento síncrono en una sola petición:** `POST /consultas` consulta las 3 fuentes en paralelo usando `ThreadPoolExecutor(max_workers=3)` con timeout de `2.0` segundos por fuente, calcula el consenso, persiste en S3 y DynamoDB, y responde directamente al cliente. Esto elimina colas (SQS/SNS/DLQ) y latencias de procesamiento asíncrono.
+2. **Sin VPC ni NAT Gateway:** Las Lambdas se ejecutan en la red gestionada de AWS para acceder a S3, DynamoDB y APIs externas sin costos de NAT Gateway ni latencias de ENI.
+3. **Empaquetado ligero:** Las funciones `functions/consulta/handler.py` y `functions/reporte/handler.py` solo usan librería estándar de Python 3.11 y `boto3` (incluido en el runtime Lambda), evitando capas o paquetes externos en los `.zip`.
+4. **Aislamiento multi-tenant por IAM:** El identificador `empresa` se deriva de `event.requestContext.authorizer.iam` (principal IAM de la petición firmada con SigV4), con fallback opcional al header `x-empresa` en pruebas locales sin contexto IAM.
+
+---
+
+## 2. Contrato de API
+
+### `POST /consultas`
+
+**Body (JSON opcional):**
+```json
+{
+  "case": "A",
+  "day": "2026-12-09",
+  "fail_sources": "source_1"
+}
+```
+- `case`: `"A"`, `"B"` o `"C"` (por defecto `"A"`).
+- `day`: fecha `YYYY-MM-DD` (por defecto fecha UTC actual).
+- `fail_sources`: opcional, lista o string separado por comas para simular fallos en modo `fixture`.
+
+**Respuesta HTTP `200` (consenso válido, `>= 2` fuentes):**
+```json
+{
+  "request_id": "550e8400-e29b-41d4-a716-446655440000",
+  "empresa": "acme",
+  "day": "2026-12-09",
+  "s3_raw_key": "raw/acme/2026-12-09/550e8400-e29b-41d4-a716-446655440000.json",
+  "summary": {
+    "PK": "TENANT#acme#DAY#2026-12-09",
+    "SK": "550e8400-e29b-41d4-a716-446655440000",
+    "empresa": "acme",
+    "day": "2026-12-09",
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "timestamp_utc": "2026-12-09T23:00:00+00:00",
+    "median_c": 20.0,
+    "range_c": 3.0,
+    "sources_valid": 3,
+    "partial_coverage": false,
+    "within_threshold": true,
+    "s3_raw_key": "raw/acme/2026-12-09/550e8400-e29b-41d4-a716-446655440000.json"
+  },
+  "raw": { "...": "..." }
+}
+```
+- Si responde exactamente **2 de 3 fuentes**, devuelve HTTP `200` con `partial_coverage: true` y `raw.coverage: "partial"`.
+
+**Respuesta HTTP `503` (`< 2` fuentes válidas o fallo de almacenamiento):**
+```json
+{
+  "request_id": "550e8400-e29b-41d4-a716-446655440000",
+  "empresa": "acme",
+  "day": "2026-12-09",
+  "error": "INSUFFICIENT_SOURCES",
+  "cause": "Only 1 of 3 sources responded validly (minimum 2 required)",
+  "sources_valid": 1,
+  "readings": [],
+  "errors": []
+}
+```
+- Si falla la escritura en S3 o DynamoDB, devuelve HTTP `503` con `error: "STORAGE_ERROR"`, `cause` y `request_id`.
+- Si el JSON o formato de `day` es inválido, devuelve HTTP `400`.
+
+---
+
+### `GET /reportes?day=YYYY-MM-DD`
+
+- `day`: parámetro query string opcional (por defecto fecha UTC actual).
+- Consulta DynamoDB con `Limit = 100` sobre `PK = TENANT#{empresa}#DAY#{day}`.
+
+**Respuesta HTTP `200`:**
+```json
+{
+  "request_id": "a1b2c3d4-...",
+  "empresa": "acme",
+  "day": "2026-12-09",
+  "generated_at_utc": "2026-12-09T23:05:00+00:00",
+  "count": 3,
+  "limit": 100,
+  "truncated": false,
+  "avg_range_c": 4.67,
+  "within_3c_count": 2,
+  "within_3c_ratio": 0.6667,
+  "partial_coverage_count": 0,
+  "s3_report_key": "reports/acme/2026-12-09/reporte.json"
+}
+```
+
+---
+
+## 3. Modelo de datos
+
+### S3 (Bucket privado con `AES256` y Public Access Block)
+- **Lotes crudos:** `raw/{empresa}/{day}/{request_id}.json`
+- **Reportes diarios:** `reports/{empresa}/{day}/reporte.json`
+
+### DynamoDB (`wc-results`, `PAY_PER_REQUEST`)
+- **Partition Key (`PK`, String):** `TENANT#{empresa}#DAY#{day}`
+- **Sort Key (`SK`, String):** `{request_id}`
+- **Atributos almacenados (resumen `<= 1 KB`):** `empresa`, `day`, `request_id`, `timestamp_utc`, `median_c`, `range_c`, `sources_valid`, `partial_coverage`, `within_threshold`, `s3_raw_key`.
+
+---
+
+## 4. Matriz de seguridad IAM (Mínimo Privilegio)
+
+No se utilizan comodines `Action: "*"` ni `Resource: "*"`. Cada Lambda tiene su propio rol y Log Group explícito:
+
+| Rol IAM | Acciones permitidas | Recurso exacto |
+| :--- | :--- | :--- |
+| `wc-{env}-consulta-role` | `s3:PutObject` | `arn:aws:s3:::{bucket}/raw/*` |
+| `wc-{env}-consulta-role` | `dynamodb:PutItem` | `arn:aws:dynamodb:{region}:{account}:table/{table}` |
+| `wc-{env}-consulta-role` | `logs:CreateLogGroup` | `arn:aws:logs:{region}:{account}:log-group:/aws/lambda/wc-{env}-consulta` |
+| `wc-{env}-consulta-role` | `logs:CreateLogStream`, `logs:PutLogEvents` | `arn:aws:logs:{region}:{account}:log-group:/aws/lambda/wc-{env}-consulta:*` |
+| `wc-{env}-reporte-role` | `dynamodb:Query` | `arn:aws:dynamodb:{region}:{account}:table/{table}` |
+| `wc-{env}-reporte-role` | `s3:PutObject` | `arn:aws:s3:::{bucket}/reports/*` |
+| `wc-{env}-reporte-role` | `logs:CreateLogGroup` | `arn:aws:logs:{region}:{account}:log-group:/aws/lambda/wc-{env}-reporte` |
+| `wc-{env}-reporte-role` | `logs:CreateLogStream`, `logs:PutLogEvents` | `arn:aws:logs:{region}:{account}:log-group:/aws/lambda/wc-{env}-reporte:*` |
+
+Ambas rutas en API Gateway HTTP API (`POST /consultas` y `GET /reportes`) exigen `authorization_type = "AWS_IAM"`.
+
+---
+
+## 5. Casos de prueba (Fixtures)
+
+| Caso | Archivo | Temperaturas (°C) | Mediana esperada | Rango esperado | Cumple umbral `<= 3 °C` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **A** | `fixtures/case_a.json` | `18.0, 20.0, 21.0` | `20.0 °C` | `3.0 °C` | Sí (`true`) |
+| **B** | `fixtures/case_b.json` | `18.0, 19.0, 20.0` | `19.0 °C` | `2.0 °C` | Sí (`true`) |
+| **C** | `fixtures/case_c.json` | `16.0, 20.0, 25.0` | `20.0 °C` | `9.0 °C` | No (`false`) |

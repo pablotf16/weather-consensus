@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""End-to-end SigV4 verification script for WeatherConsensus (local & AWS).
+
+Examples:
+    python3 scripts/test_flow.py --env local --case A
+    python3 scripts/test_flow.py --env local --case B
+    python3 scripts/test_flow.py --env local --case C
+    python3 scripts/test_flow.py --env local --report
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_MINISTACK_ENDPOINT = "http://localhost:4566"
+
+
+def _load_boto_modules() -> tuple[Any, Any, Any, Any, Any]:
+    """Import boto3 and botocore SigV4 helpers lazily."""
+    try:
+        import boto3
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+        from botocore.config import Config
+        from botocore.credentials import Credentials
+    except ImportError as exc:
+        print(
+            "Error: boto3/botocore is required to run SigV4 requests. "
+            "Install dev dependencies with: pip install -r requirements-dev.txt",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+
+    return boto3, SigV4Auth, AWSRequest, Config, Credentials
+
+
+def _read_terraform_outputs(env: str) -> dict[str, Any]:
+    """Read Terraform outputs from infra/envs/<env>."""
+    env_dir = ROOT_DIR / "infra" / "envs" / env
+    if not env_dir.is_dir():
+        return {}
+    try:
+        proc = subprocess.run(
+            ["terraform", f"-chdir={env_dir}", "output", "-json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        raw = json.loads(proc.stdout)
+        return {k: v.get("value") for k, v in raw.items() if isinstance(v, dict)}
+    except OSError:
+        return {}
+
+
+def _get_credentials(env: str, region: str) -> Any:
+    """Resolve AWS credentials (dummy test/test fallback for local MiniStack)."""
+    boto3, _, _, _, Credentials = _load_boto_modules()
+    session = boto3.Session(region_name=region)
+    creds = session.get_credentials()
+    if creds is not None:
+        return creds.get_frozen_credentials()
+    if env == "local":
+        return Credentials("test", "test")
+    raise RuntimeError(
+        "No AWS credentials found. Configure AWS CLI or environment variables."
+    )
+
+
+def _build_aws_client(service: str, env: str, region: str, endpoint_url: str | None) -> Any:
+    """Create a boto3 client for S3 or DynamoDB verification."""
+    boto3, _, _, Config, _ = _load_boto_modules()
+    kwargs: dict[str, Any] = {"region_name": region}
+    if endpoint_url:
+        kwargs["endpoint_url"] = endpoint_url
+    if env == "local":
+        kwargs["aws_access_key_id"] = os.environ.get("AWS_ACCESS_KEY_ID", "test")
+        kwargs["aws_secret_access_key"] = os.environ.get("AWS_SECRET_ACCESS_KEY", "test")
+    if service == "s3" and endpoint_url:
+        kwargs["config"] = Config(s3={"addressing_style": "path"})
+    return boto3.client(service, **kwargs)
+
+
+def signed_request(
+    method: str,
+    url: str,
+    env: str,
+    region: str,
+    body_dict: dict[str, Any] | None = None,
+    tenant_header: str | None = None,
+) -> tuple[int, dict[str, Any], float]:
+    """Send an AWS SigV4-signed HTTP request and measure latency in milliseconds."""
+    _, SigV4Auth, AWSRequest, _, _ = _load_boto_modules()
+    credentials = _get_credentials(env, region)
+
+    data_bytes: bytes | None = None
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if body_dict is not None:
+        data_bytes = json.dumps(body_dict).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if tenant_header:
+        headers["x-empresa"] = tenant_header
+
+    aws_req = AWSRequest(method=method, url=url, data=data_bytes, headers=headers)
+    SigV4Auth(credentials, "execute-api", region).add_auth(aws_req)
+
+    req = urllib.request.Request(
+        url=url,
+        data=data_bytes,
+        headers=dict(aws_req.headers),
+        method=method,
+    )
+
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            status = resp.status
+            raw_body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as err:
+        status = err.code
+        raw_body = err.read().decode("utf-8")
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    try:
+        parsed_body = json.loads(raw_body) if raw_body else {}
+    except json.JSONDecodeError:
+        parsed_body = {"raw_body": raw_body}
+
+    return status, parsed_body, latency_ms
+
+
+def _verify_consulta(
+    s3_client: Any,
+    ddb_client: Any,
+    bucket: str,
+    table: str,
+    body: dict[str, Any],
+) -> bool:
+    """Verify S3 raw object and DynamoDB summary item exist."""
+    ok = True
+    s3_key = body.get("s3_raw_key")
+    summary = body.get("summary") or {}
+    pk = summary.get("PK")
+    sk = summary.get("SK")
+
+    if not s3_key:
+        print("[FAIL] S3 verification skipped: missing s3_raw_key in response")
+        ok = False
+    else:
+        try:
+            s3_client.head_object(Bucket=bucket, Key=s3_key)
+            print(f"[OK]   S3 object exists: s3://{bucket}/{s3_key}")
+        except Exception as exc:
+            print(f"[FAIL] S3 object check failed (s3://{bucket}/{s3_key}): {exc}")
+            ok = False
+
+    if not pk or not sk:
+        print("[FAIL] DynamoDB verification skipped: missing PK/SK in summary")
+        ok = False
+    else:
+        try:
+            res = ddb_client.get_item(
+                TableName=table,
+                Key={"PK": {"S": pk}, "SK": {"S": sk}},
+            )
+            if "Item" in res:
+                print(f"[OK]   DynamoDB item exists: PK={pk}, SK={sk}")
+            else:
+                print(f"[FAIL] DynamoDB item not found: PK={pk}, SK={sk}")
+                ok = False
+        except Exception as exc:
+            print(f"[FAIL] DynamoDB check failed: {exc}")
+            ok = False
+
+    return ok
+
+
+def _verify_reporte(s3_client: Any, bucket: str, body: dict[str, Any]) -> bool:
+    """Verify S3 report object exists."""
+    s3_key = body.get("s3_report_key")
+    if not s3_key:
+        print("[FAIL] S3 verification skipped: missing s3_report_key in response")
+        return False
+    try:
+        s3_client.head_object(Bucket=bucket, Key=s3_key)
+        print(f"[OK]   S3 report exists: s3://{bucket}/{s3_key}")
+        return True
+    except Exception as exc:
+        print(f"[FAIL] S3 report check failed (s3://{bucket}/{s3_key}): {exc}")
+        return False
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Send SigV4-signed requests to WeatherConsensus API and verify S3/DynamoDB."
+    )
+    parser.add_argument(
+        "--env",
+        choices=("local", "aws"),
+        default="local",
+        help="Target environment (default: local)",
+    )
+    parser.add_argument(
+        "--case",
+        choices=("A", "B", "C", "a", "b", "c"),
+        help="Run POST /consultas for fixture case A, B, or C",
+    )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="Run GET /reportes for the selected day",
+    )
+    parser.add_argument(
+        "--day",
+        default=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        help="Target day in YYYY-MM-DD format (default: today UTC)",
+    )
+    parser.add_argument(
+        "--fail-sources",
+        default="",
+        help="Optional comma-separated sources to fail (e.g. source_1 or source_1,source_2)",
+    )
+    parser.add_argument("--api-endpoint", default="", help="Override API Gateway base URL")
+    parser.add_argument("--bucket", default="", help="Override S3 bucket name")
+    parser.add_argument("--table", default="", help="Override DynamoDB table name")
+    parser.add_argument("--region", default="us-east-1", help="AWS region (default: us-east-1)")
+    parser.add_argument(
+        "--aws-endpoint-url",
+        default="",
+        help="Override AWS SDK endpoint URL (default in local: http://localhost:4566)",
+    )
+    parser.add_argument(
+        "--tenant",
+        default="",
+        help="Optional x-empresa header for local requests without IAM userArn",
+    )
+    parser.add_argument(
+        "--skip-verify",
+        action="store_true",
+        help="Skip S3/DynamoDB existence verification after HTTP response",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not args.case and not args.report:
+        print("Error: specify --case {A,B,C} and/or --report", file=sys.stderr)
+        return 2
+
+    tf_outputs = _read_terraform_outputs(args.env)
+    api_endpoint = (args.api_endpoint or tf_outputs.get("api_endpoint") or "").rstrip("/")
+    bucket = args.bucket or tf_outputs.get("s3_bucket_name") or (
+        "wc-data-local" if args.env == "local" else ""
+    )
+    table = args.table or tf_outputs.get("ddb_table_name") or "wc-results"
+    aws_endpoint_url = (
+        args.aws_endpoint_url
+        or (DEFAULT_MINISTACK_ENDPOINT if args.env == "local" else "")
+        or None
+    )
+
+    if not api_endpoint:
+        print(
+            f"Error: could not resolve api_endpoint from Terraform outputs for env={args.env}. "
+            "Deploy Terraform first or pass --api-endpoint.",
+            file=sys.stderr,
+        )
+        return 1
+
+    s3_client = None
+    ddb_client = None
+    if not args.skip_verify:
+        s3_client = _build_aws_client("s3", args.env, args.region, aws_endpoint_url)
+        ddb_client = _build_aws_client("dynamodb", args.env, args.region, aws_endpoint_url)
+
+    all_ok = True
+
+    if args.case:
+        case_upper = args.case.upper()
+        payload: dict[str, Any] = {"case": case_upper, "day": args.day}
+        if args.fail_sources:
+            payload["fail_sources"] = args.fail_sources
+
+        url = f"{api_endpoint}/consultas"
+        status, body, latency_ms = signed_request(
+            method="POST",
+            url=url,
+            env=args.env,
+            region=args.region,
+            body_dict=payload,
+            tenant_header=args.tenant or None,
+        )
+        print(f"=== POST /consultas (case={case_upper}) ===")
+        print(f"HTTP Status : {status}")
+        print(f"Request ID  : {body.get('request_id', 'N/A')}")
+        print(f"Latency     : {latency_ms} ms")
+        print(json.dumps(body, indent=2, ensure_ascii=False))
+
+        if status == 200 and not args.skip_verify and s3_client and ddb_client:
+            if not bucket:
+                print("[FAIL] S3 bucket name not resolved; pass --bucket")
+                all_ok = False
+            else:
+                all_ok = _verify_consulta(s3_client, ddb_client, bucket, table, body) and all_ok
+        elif status >= 400 and not args.fail_sources:
+            all_ok = False
+
+    if args.report:
+        query = urllib.parse.urlencode({"day": args.day})
+        url = f"{api_endpoint}/reportes?{query}"
+        status, body, latency_ms = signed_request(
+            method="GET",
+            url=url,
+            env=args.env,
+            region=args.region,
+            tenant_header=args.tenant or None,
+        )
+        print(f"=== GET /reportes (day={args.day}) ===")
+        print(f"HTTP Status : {status}")
+        print(f"Request ID  : {body.get('request_id', 'N/A')}")
+        print(f"Latency     : {latency_ms} ms")
+        print(json.dumps(body, indent=2, ensure_ascii=False))
+
+        if status == 200 and not args.skip_verify and s3_client:
+            if not bucket:
+                print("[FAIL] S3 bucket name not resolved; pass --bucket")
+                all_ok = False
+            else:
+                all_ok = _verify_reporte(s3_client, bucket, body) and all_ok
+        elif status >= 400:
+            all_ok = False
+
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
