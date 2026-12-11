@@ -42,6 +42,9 @@ weather-consensus/
 │   ├── case_a.json             # Caso A: 18, 20, 21 °C (rango 3 °C)
 │   ├── case_b.json             # Caso B: 18, 19, 20 °C (rango 2 °C)
 │   └── case_c.json             # Caso C: 16, 20, 25 °C (rango 9 °C)
+├── frontend/
+│   ├── server.py               # Servidor web local + proxy firmador AWS SigV4
+│   └── static/                 # Sunlit Client Portal — Pronóstico de Consenso (HTML, CSS y JS)
 ├── functions/
 │   ├── consulta/handler.py     # Lambda POST /consultas
 │   └── reporte/handler.py      # Lambda GET /reportes
@@ -121,6 +124,19 @@ python3 scripts/test_flow.py --env local --case A --day "$DIA_FALLOS" --fail-sou
 # Fallo de consenso (< 2 fuentes válidas -> HTTP 503 con request_id y causa)
 python3 scripts/test_flow.py --env local --case A --day "$DIA_FALLOS" --fail-sources source_1,source_2
 ```
+
+### 5. Levantar el Portal de Cliente (Frontend + Proxy SigV4)
+El dashboard web sirve el **Sunlit Client Portal** (*Pronóstico de Consenso*: buscador de ubicación/hora, temperatura consensuada, nivel de confianza, gráfico de convergencia, transparencia de los 3 proveedores, resumen de confiabilidad diaria y exportación CSV/JSON), firmando automáticamente cada petición con **AWS SigV4** desde un proxy local ligero:
+
+```bash
+# Contra MiniStack local (resuelve api_endpoint automáticamente desde Terraform)
+python3 frontend/server.py --env local --port 8080
+
+# Contra AWS real (usando credenciales activas en tu entorno)
+python3 frontend/server.py --env aws --port 8080
+```
+
+Luego abre `http://127.0.0.1:8080` en tu navegador.
 
 ---
 
