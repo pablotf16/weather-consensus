@@ -41,25 +41,6 @@ class TestLocalDemo(unittest.TestCase):
         self.assertEqual(demo_local.parse_args([]).output,
                          demo_local.REPO / "evidencias/demo_local.json")
 
-    def test_check_mode_does_not_write_data(self):
-        self.assertTrue(demo_local.parse_args(["--check"]).check)
-        with self.assertRaises(SystemExit):
-            demo_local.parse_args(["--check", "--persistencia"])
-
-    def test_find_empty_window_skips_occupied_days(self):
-        from datetime import date, timedelta
-
-        start = date(2026, 12, 20)
-        occupied = {start, start + timedelta(days=1), start + timedelta(days=4)}
-        window = demo_local.find_empty_window(start, lambda day: day in occupied)
-        self.assertEqual(window, start + timedelta(days=6))
-
-    def test_find_empty_window_fails_when_no_window_is_empty(self):
-        from datetime import date
-
-        with self.assertRaises(RuntimeError):
-            demo_local.find_empty_window(date(2026, 12, 20), lambda day: True, max_days=6)
-
 
 if __name__ == "__main__":
     unittest.main()

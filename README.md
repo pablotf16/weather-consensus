@@ -129,13 +129,10 @@ terraform -chdir=infra/envs/local apply local.tfplan
 La demo completa, con `weather_adapter = "fixture"` ya desplegado, se ejecuta en un comando desde la raíz del repositorio:
 
 ```bash
-python3 scripts/demo_local.py --check   # preflight: no escribe datos
-python3 scripts/demo_local.py           # demo A/B/C + evidencia
+python3 scripts/demo_local.py
 ```
 
-El guion completo, con el orden de comandos para la presentación y la recuperación ante fallos, está en [`docs/DEMO_RUNBOOK.md`](docs/DEMO_RUNBOOK.md).
-
-Verifica A/B/C, objetos S3, resúmenes DynamoDB, reporte agregado, cobertura parcial y HTTP 503. Busca tres fechas vacías a partir de mañana para no mezclar resultados anteriores ni la consulta inicial del portal. Guarda evidencia y latencias reales del emulador en `evidencias/demo_local.json` (excluido de Git). Solo admite MiniStack HTTP local en puerto 4566 y utiliza credenciales ficticias; no despliega infraestructura. Terraform debe estar en `PATH`, o puedes indicar su ejecutable mediante `TF_BIN`. `--check` valida Terraform, Lambda, S3, DynamoDB y la API sin escribir datos.
+Verifica A/B/C, objetos S3, resúmenes DynamoDB, reporte agregado, cobertura parcial y HTTP 503. Busca tres fechas vacías para no mezclar resultados anteriores. Guarda evidencia y latencias reales del emulador en `evidencias/demo_local.json` (excluido de Git). Solo admite MiniStack HTTP local en puerto 4566 y utiliza credenciales ficticias; no despliega infraestructura. Terraform debe estar en `PATH`, o puedes indicar su ejecutable mediante `TF_BIN`.
 
 Para comprobar persistencia, después de una demo exitosa:
 
@@ -144,16 +141,15 @@ podman restart wc-ministack
 python3 scripts/demo_local.py --persistencia
 ```
 
-`--persistencia` vuelve a leer los registros y objetos de la ejecución anterior; el reinicio es manual y el contenedor debe haberse creado con `S3_PERSIST=1`. `--output /ruta/resultado.json` permite elegir otro archivo y debe repetirse al verificar persistencia. Las temperaturas son sintéticas; estas comprobaciones no prueban IAM real ni APIs meteorológicas externas.
+`--persistencia` vuelve a leer los registros y objetos de la ejecución anterior; el reinicio es manual. `--output /ruta/resultado.json` permite elegir otro archivo y debe repetirse al verificar persistencia. Las temperaturas son sintéticas; estas comprobaciones no prueban IAM real ni APIs meteorológicas externas.
 
 Los comandos individuales equivalentes son:
 
 Para comprobar el agregado exacto A/B/C, elige un día sin registros previos y ejecuta cada caso una sola vez. Usa otro día para las pruebas de fallos: una consulta con cobertura parcial también crea un registro y modificaría el reporte.
 
 ```bash
-# Elige fechas sin registros previos; cámbialas si repites el ensayo.
-DIA_DEMO=$(date -u -d '+120 days' +%F)
-DIA_FALLOS=$(date -u -d '+121 days' +%F)
+DIA_DEMO=2026-12-15
+DIA_FALLOS=2026-12-16
 
 # Casos base (A, B y C)
 python3 scripts/test_flow.py --env local --case A --day "$DIA_DEMO"

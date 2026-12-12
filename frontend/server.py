@@ -470,13 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         table_override=args.table,
     )
     targets = settings.resolve_targets()
-    try:
-        server = ThreadingHTTPServer((args.host, args.port), make_handler(settings))
-    except OSError as exc:
-        raise SystemExit(
-            f"No se pudo escuchar en {args.host}:{args.port}: {exc}. "
-            "Usa --port con otro puerto o detén el proceso que lo ocupa."
-        ) from None
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(settings))
     url = f"http://{args.host}:{args.port}"
     print("=== WeatherConsensus · Sala de Control de Consenso ===")
     print(f"Dashboard URL : {url}")

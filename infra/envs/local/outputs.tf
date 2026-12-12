@@ -3,11 +3,6 @@ output "api_endpoint" {
   value       = module.backend.api_endpoint
 }
 
-output "weather_adapter" {
-  description = "Weather adapter mode configured for this environment"
-  value       = var.weather_adapter
-}
-
 output "s3_bucket_name" {
   description = "Private S3 bucket name"
   value       = module.backend.s3_bucket_name
