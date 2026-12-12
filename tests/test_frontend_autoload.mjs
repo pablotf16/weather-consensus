@@ -709,3 +709,32 @@ test("shows fixture demo banner, provider attribution, truncated report banner, 
   assert.equal(harness.$("report-error").classList.contains("hidden"), false);
   assert.equal(harness.$("rep-count").textContent, "—");
 });
+
+test("asymmetric readings use max-minus-min agreement without a median-centered band", async () => {
+  const envelope = makeFull200Envelope();
+  Object.assign(envelope.data.summary, { median_c: 20, range_c: 3, within_threshold: true });
+  envelope.data.raw.readings.forEach((r, i) => { r.temperature_c = [18, 20, 21][i]; });
+  const harness = createHarness({
+    fetchImpl: async (url) => {
+      if (url === "/api/config") return jsonResponse({ env: "local" });
+      if (url === "/api/consultas") return jsonResponse(envelope);
+      if (url.startsWith("/api/reportes")) return jsonResponse(makeReportEnvelope());
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  await harness.app.bootstrapApp();
+
+  assert.equal(harness.$("hero-range").textContent, "3.0 °C");
+  assert.equal(harness.$("confidence-badge").textContent, "Acuerdo entre 3 fuentes");
+  assert.match(harness.$("confidence-desc").textContent, /no mide exactitud/);
+  const svg = harness.$("convergence-svg-wrap").innerHTML;
+  assert.doesNotMatch(svg, /stroke-dasharray/);
+  const dots = [...svg.matchAll(/<circle cx="([\d.]+)"/g)].map((m) => Number(m[1]));
+  const range = svg.match(/<rect x="([\d.]+)" y="50" width="([\d.]+)" height="8"/);
+  assert.equal(dots.length, 3);
+  assert.equal(Number(range[1]), Math.min(...dots));
+  assert.ok(Math.abs(Number(range[1]) + Number(range[2]) - Math.max(...dots)) < 0.2);
+  const labelRows = [...svg.matchAll(/<text x="[\d.]+" y="([\d.]+)"[^>]*font-weight="700"/g)].map((m) => m[1]);
+  assert.equal(new Set(labelRows).size, 3, "Provider labels use separate rows");
+  assert.doesNotMatch(indexHtml, /±1\.5|fuentes meteorológicas independientes/);
+});
