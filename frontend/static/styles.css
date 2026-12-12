@@ -512,6 +512,44 @@ body {
   border-color: var(--coral-200);
 }
 
+.conf-demo {
+  background: var(--sky-50);
+  color: var(--sky-700);
+  border-color: #bae6fd;
+}
+
+.demo-banner {
+  padding: 0.72rem 1rem;
+  border-radius: var(--radius-md);
+  background: linear-gradient(90deg, var(--sky-50), var(--amber-50));
+  border: 1px solid #bae6fd;
+  color: var(--sky-700);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.report-error {
+  grid-column: span 3;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-sm);
+  background: var(--coral-50);
+  border: 1px solid var(--coral-200);
+  color: #881337;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.truncated-banner {
+  grid-column: span 3;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-sm);
+  background: var(--amber-50);
+  border: 1px solid var(--amber-200);
+  color: #92400e;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
 .confidence-desc {
   margin: 0;
   font-size: 0.86rem;
