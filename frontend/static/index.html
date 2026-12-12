@@ -100,10 +100,20 @@
         </div>
         <p id="alert-message">—</p>
       </div>
+      <button type="button" id="btn-retry" class="btn-retry">Reintentar</button>
     </section>
 
     <!-- Consensus Hero Card -->
-    <section class="card consensus-card" aria-label="Resultado de consenso térmico">
+    <section class="card consensus-card" id="consensus-card" aria-label="Resultado de consenso térmico">
+      <div id="loading-banner" class="loading-banner hidden" role="status" aria-live="polite">
+        <span class="loading-spinner" aria-hidden="true"></span>
+        <span id="loading-text">Consultando pronóstico actual…</span>
+      </div>
+
+      <div id="partial-coverage-banner" class="partial-banner hidden" role="status">
+        <strong>Cobertura parcial (2 de 3 fuentes activas):</strong> consenso calculado con los dos proveedores disponibles.
+      </div>
+
       <div class="consensus-main">
         <div class="consensus-left">
           <div class="sun-badge-wrap" aria-hidden="true">
@@ -163,6 +173,12 @@
         <div id="convergence-svg-wrap" class="conv-svg-wrap">
           <div class="conv-empty">Realiza una consulta para visualizar la convergencia entre proveedores.</div>
         </div>
+      </div>
+
+      <div id="consensus-trace" class="consensus-trace">
+        <span class="trace-item">Hora objetivo: <span id="hero-target-utc" class="mono">—</span></span>
+        <span class="trace-item">Consultado: <span id="hero-retrieved-utc" class="mono">—</span></span>
+        <span class="trace-item">ID de consulta: <code id="hero-request-id" class="mono">—</code></span>
       </div>
     </section>
 

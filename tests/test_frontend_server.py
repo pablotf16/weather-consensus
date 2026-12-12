@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from http.server import ThreadingHTTPServer
 import json
+import subprocess
 import threading
 import unittest
 from unittest.mock import patch
@@ -129,6 +130,10 @@ class TestFrontendServer(unittest.TestCase):
                 html = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200)
                 self.assertIn("Pronóstico de Consenso", html)
+                self.assertIn('id="loading-banner"', html)
+                self.assertIn('id="partial-coverage-banner"', html)
+                self.assertIn('id="hero-request-id"', html)
+                self.assertIn('id="btn-retry"', html)
 
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/config", timeout=5) as resp:
                 cfg = json.loads(resp.read().decode("utf-8"))
@@ -172,6 +177,20 @@ class TestFrontendServer(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_frontend_autoload_behavior_suite(self) -> None:
+        result = subprocess.run(
+            ["node", "--test", "tests/test_frontend_autoload.mjs"],
+            cwd=dashboard_server.ROOT_DIR,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"Node autoload suite failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+        )
 
 
 if __name__ == "__main__":
