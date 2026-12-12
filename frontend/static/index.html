@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WeatherConsensus · Pronóstico de Consenso</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Clear-Sky Header -->
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="sun-emblem" aria-hidden="true">
+          <svg viewBox="0 0 36 36" fill="none">
+            <circle cx="18" cy="18" r="7.5" fill="#F59E0B" />
+            <circle cx="18" cy="18" r="11" stroke="#FBBF24" stroke-width="1.5" opacity="0.5" />
+            <path d="M18 3V6.5M18 29.5V33M3 18H6.5M29.5 18H33M7.4 7.4L9.9 9.9M26.1 26.1L28.6 28.6M28.6 7.4L26.1 9.9M9.9 26.1L7.4 28.6" stroke="#F59E0B" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div>
+          <span class="brand-name">WeatherConsensus</span>
+          <span class="brand-tag">Pronóstico Multi-Fuente</span>
+        </div>
+      </div>
+
+      <div class="header-status">
+        <div class="status-pill" title="Organización autenticada">
+          <span class="pill-muted">Cuenta:</span>
+          <strong id="hdr-empresa">—</strong>
+        </div>
+        <div class="status-pill status-online" id="hdr-service-pill">
+          <span class="live-dot" id="hdr-dot"></span>
+          <span id="hdr-service-text">Servicio activo</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-wrap">
+    <!-- Hero Forecast Search -->
+    <section class="hero-search" aria-label="Buscador de pronóstico">
+      <div class="hero-copy">
+        <h1>Temperatura consensuada con respaldo multi-proveedor</h1>
+        <p>Compara en tiempo real tres fuentes meteorológicas independientes para tomar decisiones operativas con mayor certeza.</p>
+      </div>
+
+      <form id="search-form" class="search-bar">
+        <div class="search-field field-location">
+          <label for="input-location">Ubicación</label>
+          <select id="input-location" class="control">
+            <option value="Santiago Centro|-33.4489|-70.6693" selected>Santiago Centro (-33.45, -70.67)</option>
+            <option value="Valparaíso|-33.0472|-71.6127">Valparaíso (-33.05, -71.61)</option>
+            <option value="Antofagasta|-23.6509|-70.3975">Antofagasta (-23.65, -70.40)</option>
+            <option value="Concepción|-36.8201|-73.0444">Concepción (-36.82, -73.04)</option>
+            <option value="Punta Arenas|-53.1638|-70.9171">Punta Arenas (-53.16, -70.92)</option>
+            <option value="custom">Coordenadas personalizadas…</option>
+          </select>
+        </div>
+
+        <div id="custom-coords" class="custom-coords hidden">
+          <div class="search-field">
+            <label for="input-lat">Latitud</label>
+            <input id="input-lat" type="number" step="0.0001" min="-90" max="90" value="-33.4489" required class="control mono" />
+          </div>
+          <div class="search-field">
+            <label for="input-lon">Longitud</label>
+            <input id="input-lon" type="number" step="0.0001" min="-180" max="180" value="-70.6693" required class="control mono" />
+          </div>
+        </div>
+
+        <div class="search-field">
+          <label for="input-date">Fecha (UTC)</label>
+          <input id="input-date" type="date" required class="control mono" />
+        </div>
+
+        <div class="search-field">
+          <div class="label-split">
+            <label for="input-hour">Hora objetivo</label>
+            <button type="button" id="btn-now" class="text-btn">Ahora</button>
+          </div>
+          <select id="input-hour" class="control mono"></select>
+        </div>
+
+        <div class="search-action">
+          <button type="submit" id="btn-consultar" class="btn-primary">
+            <span id="btn-consultar-label">Consultar pronóstico</span>
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Error Alert (503 / Validation / Connectivity) -->
+    <section id="alert-card" class="alert-card hidden" role="alert">
+      <div class="alert-icon" aria-hidden="true">!</div>
+      <div class="alert-content">
+        <div class="alert-head">
+          <strong id="alert-title">Sin consenso disponible</strong>
+          <span class="ref-code" id="alert-ref">Ref: —</span>
+        </div>
+        <p id="alert-message">—</p>
+      </div>
+    </section>
+
+    <!-- Consensus Hero Card -->
+    <section class="card consensus-card" aria-label="Resultado de consenso térmico">
+      <div id="demo-data-banner" class="demo-banner hidden" role="status">
+        <strong>Datos de demostración:</strong> esta respuesta proviene de lecturas simuladas y no corresponde a un pronóstico operativo real.
+      </div>
+      <div class="consensus-main">
+        <div class="consensus-left">
+          <div class="sun-badge-wrap" aria-hidden="true">
+            <svg viewBox="0 0 64 64" fill="none" class="sun-hero-svg">
+              <circle cx="32" cy="32" r="26" fill="#FEF3C7" />
+              <circle cx="32" cy="32" r="15" fill="#F59E0B" />
+              <path d="M32 9V14M32 50V55M9 32H14M50 32H55M15.7 15.7L19.3 19.3M44.7 44.7L48.3 48.3M48.3 15.7L44.7 19.3M19.3 44.7L15.7 48.3" stroke="#F59E0B" stroke-width="2.6" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div>
+            <span class="kicker">TEMPERATURA DE CONSENSO</span>
+            <div class="temp-display">
+              <span id="hero-median" class="mono">—</span>
+              <span class="temp-unit">°C</span>
+            </div>
+            <div class="location-meta" id="hero-meta">
+              Selecciona una ubicación y hora objetivo para consultar.
+            </div>
+          </div>
+        </div>
+
+        <div class="consensus-right">
+          <span id="confidence-badge" class="confidence-pill conf-neutral">Listo para consultar</span>
+          <p id="confidence-desc" class="confidence-desc">
+            Evaluaremos la convergencia térmica entre Open-Meteo, MET Norway y WeatherAPI.
+          </p>
+          <div class="quick-stats">
+            <div class="q-stat">
+              <span>Variación entre fuentes</span>
+              <strong id="hero-range" class="mono">—</strong>
+            </div>
+            <div class="q-stat">
+              <span>Fuentes activas</span>
+              <strong id="hero-sources" class="mono">— / 3</strong>
+            </div>
+            <div class="q-stat">
+              <span>Tiempo de respuesta</span>
+              <strong id="hero-latency" class="mono">—</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Convergence Bar SVG -->
+      <div class="convergence-box">
+        <div class="conv-head">
+          <div>
+            <h2>Convergencia entre proveedores</h2>
+            <p>Ventana óptima de acuerdo dentro de ±1.5 °C respecto al consenso (rango máximo de 3.0 °C).</p>
+          </div>
+          <div class="conv-legend">
+            <span><i class="leg-band"></i> Ventana óptima (3.0 °C)</span>
+            <span><i class="leg-range"></i> Rango observado</span>
+            <span><i class="leg-med"></i> Consenso</span>
+          </div>
+        </div>
+        <div id="convergence-svg-wrap" class="conv-svg-wrap">
+          <div class="conv-empty">Realiza una consulta para visualizar la convergencia entre proveedores.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3 Transparent Provider Cards -->
+    <section aria-label="Detalle por proveedor meteorológico">
+      <div class="section-head">
+        <div>
+          <h2>Transparencia multi-fuente</h2>
+          <p>Lectura individual, diferencia frente al consenso y horario de actualización de cada proveedor.</p>
+        </div>
+      </div>
+      <div class="providers-grid" id="providers-grid">
+        <!-- Rendered by app.js -->
+      </div>
+    </section>
+
+    <!-- Daily Reliability Summary + Recent Consultations -->
+    <section class="lower-grid">
+      <!-- Daily Reliability Summary (GET /reportes) -->
+      <article class="card reliability-card">
+        <div class="card-head-row">
+          <div>
+            <h2>Resumen de confiabilidad diaria</h2>
+            <p>Consolidado de acuerdo entre modelos para la fecha seleccionada.</p>
+          </div>
+          <div class="day-nav">
+            <button type="button" id="btn-prev-day" class="btn-icon" aria-label="Día anterior">←</button>
+            <input type="date" id="report-day" class="control control-sm mono" aria-label="Fecha del reporte" />
+            <button type="button" id="btn-next-day" class="btn-icon" aria-label="Día siguiente">→</button>
+          </div>
+        </div>
+
+        <div class="rel-kpis">
+          <div id="report-error" class="report-error hidden" role="alert"></div>
+          <div id="rep-truncated-banner" class="truncated-banner hidden" role="status"></div>
+          <div class="rel-tile rel-tile-wide">
+            <div class="rel-tile-top">
+              <span>Índice de acuerdo diario</span>
+              <strong id="rep-ratio-pct" class="mono">—%</strong>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="rep-ratio-bar" style="width: 0%;"></div>
+            </div>
+            <small id="rep-ratio-note">Porcentaje de pronósticos dentro del margen óptimo de 3.0 °C.</small>
+          </div>
+
+          <div class="rel-tile">
+            <span>Variación promedio</span>
+            <strong id="rep-avg-range" class="mono">— °C</strong>
+            <small>Diferencia media diaria</small>
+          </div>
+
+          <div class="rel-tile">
+            <span>Pronósticos consultados</span>
+            <strong id="rep-count" class="mono">—</strong>
+            <small id="rep-within-note">En acuerdo: —</small>
+          </div>
+
+          <div class="rel-tile">
+            <span>Respaldo parcial</span>
+            <strong id="rep-partial" class="mono">—</strong>
+            <small>Operados con 2 de 3 fuentes</small>
+          </div>
+        </div>
+
+        <div class="rel-footer">
+          <span class="rel-updated" id="rep-updated">Actualizado: —</span>
+          <div class="export-btns">
+            <button type="button" id="btn-export-csv" class="btn-outline">Descargar CSV</button>
+            <button type="button" id="btn-export-json" class="btn-outline">Descargar JSON</button>
+          </div>
+        </div>
+      </article>
+
+      <!-- Recent Consultations in Session -->
+      <article class="card recent-card">
+        <div class="card-head-row">
+          <div>
+            <h2>Consultas recientes</h2>
+            <p>Alterna entre ubicaciones consultadas en esta sesión.</p>
+          </div>
+        </div>
+
+        <div id="recent-list" class="recent-list">
+          <div class="recent-empty">
+            Tus consultas aparecerán aquí para comparar ubicaciones y horarios fácilmente.
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
