@@ -42,7 +42,7 @@
     <section class="hero-search" aria-label="Buscador de pronóstico">
       <div class="hero-copy">
         <h1>Temperatura consensuada con respaldo multi-proveedor</h1>
-        <p>Compara en tiempo real tres fuentes meteorológicas independientes para tomar decisiones operativas con mayor certeza.</p>
+        <p>Compara tres fuentes meteorológicas para conocer su grado de acuerdo. El consenso no garantiza exactitud.</p>
       </div>
 
       <form id="search-form" class="search-bar">
@@ -165,10 +165,9 @@
         <div class="conv-head">
           <div>
             <h2>Convergencia entre proveedores</h2>
-            <p>Ventana óptima de acuerdo dentro de ±1.5 °C respecto al consenso (rango máximo de 3.0 °C).</p>
+            <p>Acuerdo si la temperatura máxima menos la mínima es ≤ 3.0 °C. La mediana es el consenso.</p>
           </div>
           <div class="conv-legend">
-            <span><i class="leg-band"></i> Ventana óptima (3.0 °C)</span>
             <span><i class="leg-range"></i> Rango observado</span>
             <span><i class="leg-med"></i> Consenso</span>
           </div>
@@ -204,7 +203,7 @@
       <article class="card reliability-card">
         <div class="card-head-row">
           <div>
-            <h2>Resumen de confiabilidad diaria</h2>
+            <h2>Resumen de acuerdo diario</h2>
             <p>Consolidado de acuerdo entre modelos para la fecha seleccionada.</p>
           </div>
           <div class="day-nav">
@@ -225,7 +224,7 @@
             <div class="progress-track">
               <div class="progress-fill" id="rep-ratio-bar" style="width: 0%;"></div>
             </div>
-            <small id="rep-ratio-note">Porcentaje de pronósticos dentro del margen óptimo de 3.0 °C.</small>
+            <small id="rep-ratio-note">Porcentaje de consultas con rango entre fuentes ≤ 3 °C; no mide exactitud.</small>
           </div>
 
           <div class="rel-tile">

@@ -4,15 +4,15 @@
   "unit": "C",
   "sources": {
     "source_1": {
-      "provider": "open_meteo",
+      "provider": "open_meteo_gfs",
       "temperature_c": 18.0
     },
     "source_2": {
-      "provider": "weatherapi",
+      "provider": "met_norway",
       "temperature_c": 20.0
     },
     "source_3": {
-      "provider": "openweather",
+      "provider": "weatherapi",
       "temperature_c": 21.0
     }
   }

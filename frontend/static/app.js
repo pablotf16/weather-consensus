@@ -333,11 +333,9 @@ function renderConvergenceChart(readings, medianC, withinThreshold, isDemo = fal
   const temps = readings.map((r) => Number(r.temperature_c));
   const minT = Math.min(...temps);
   const maxT = Math.max(...temps);
-  const tolLow = medianC - 1.5;
-  const tolHigh = medianC + 1.5;
 
-  const domainMin = Math.floor(Math.min(minT, tolLow) - 2);
-  const domainMax = Math.ceil(Math.max(maxT, tolHigh) + 2);
+  const domainMin = Math.floor(minT - 2);
+  const domainMax = Math.ceil(maxT + 2);
   const span = Math.max(1, domainMax - domainMin);
 
   const width = 760;
@@ -347,8 +345,6 @@ function renderConvergenceChart(readings, medianC, withinThreshold, isDemo = fal
   const innerW = width - padX * 2;
   const xOf = (v) => padX + ((v - domainMin) / span) * innerW;
 
-  const bandX = xOf(tolLow);
-  const bandW = Math.max(4, xOf(tolHigh) - bandX);
   const rangeX = xOf(minT);
   const rangeW = Math.max(4, xOf(maxT) - rangeX);
   const medX = xOf(medianC);
@@ -366,7 +362,7 @@ function renderConvergenceChart(readings, medianC, withinThreshold, isDemo = fal
 
   const counts = {};
   const dots = readings
-    .map((r) => {
+    .map((r, labelIndex) => {
       const val = Number(r.temperature_c);
       const key = val.toFixed(1);
       const idx = counts[key] || 0;
@@ -378,7 +374,7 @@ function renderConvergenceChart(readings, medianC, withinThreshold, isDemo = fal
       return `
         <g>
           <circle cx="${px.toFixed(1)}" cy="${py}" r="6.5" fill="#ffffff" stroke="#0284c7" stroke-width="2.5" />
-          <text x="${px.toFixed(1)}" y="${py - 12}" text-anchor="middle" fill="#0f172a" font-size="11" font-weight="700" font-family="sans-serif">
+          <text x="${px.toFixed(1)}" y="${12 + labelIndex * 14}" text-anchor="middle" fill="#0f172a" font-size="11" font-weight="700" font-family="sans-serif">
             ${escapeHtml(shortName)} ${val.toFixed(1)}°
           </text>
         </g>`;
@@ -388,8 +384,6 @@ function renderConvergenceChart(readings, medianC, withinThreshold, isDemo = fal
   wrap.innerHTML = `
     <svg viewBox="0 0 ${width} ${height}" width="100%" height="112" role="img" aria-label="Gráfico de convergencia térmica">
       <rect x="${padX}" y="${trackY - 5}" width="${innerW}" height="10" rx="5" fill="#e2e8f0" />
-      <rect x="${bandX.toFixed(1)}" y="${trackY - 15}" width="${bandW.toFixed(1)}" height="30" rx="6"
-            fill="#d1fae5" stroke="#34d399" stroke-dasharray="4 3" />
       <rect x="${rangeX.toFixed(1)}" y="${trackY - 4}" width="${rangeW.toFixed(1)}" height="8" rx="4"
             fill="${rangeColor}" opacity="0.9" />
       <line x1="${medX.toFixed(1)}" y1="${trackY - 22}" x2="${medX.toFixed(1)}" y2="${trackY + 18}"
@@ -464,11 +458,11 @@ function applyConsultationResult(entry) {
         desc.textContent = `Lecturas de demostración (variación simulada de ${range.toFixed(1)} °C entre ${valid} de 3 fuentes). No corresponde a un pronóstico operativo.`;
       } else if (within && !partial) {
         badge.className = "confidence-pill conf-high";
-        badge.textContent = "Alta confianza";
-        desc.textContent = `Los tres proveedores coinciden dentro del margen óptimo de 3.0 °C (variación de ${range.toFixed(1)} °C).`;
+        badge.textContent = "Acuerdo entre 3 fuentes";
+        desc.textContent = `Los tres proveedores coinciden dentro del umbral del proyecto de 3.0 °C (variación de ${range.toFixed(1)} °C).`;
       } else if (partial && within) {
         badge.className = "confidence-pill conf-moderate";
-        badge.textContent = "Confianza moderada · Respaldo parcial";
+        badge.textContent = "Acuerdo parcial · 2 fuentes";
         desc.textContent = `Operando con ${valid} de 3 fuentes activas; ambas convergen dentro del margen de 3.0 °C.`;
       } else if (!within && partial) {
         badge.className = "confidence-pill conf-moderate";
@@ -476,10 +470,12 @@ function applyConsultationResult(entry) {
         desc.textContent = `Respondieron ${valid} de 3 fuentes y presentan una diferencia de ${range.toFixed(1)} °C entre modelos.`;
       } else {
         badge.className = "confidence-pill conf-moderate";
-        badge.textContent = "Confianza moderada · Modelos divergentes";
+        badge.textContent = "Fuentes divergentes";
         desc.textContent = `Los proveedores muestran una diferencia de ${range.toFixed(1)} °C (superior al margen de 3.0 °C).`;
       }
     }
+
+    if (desc && !isDemo) desc.textContent += " El acuerdo no mide exactitud frente al clima observado.";
 
     renderConvergenceChart(readings, median, within, isDemo);
     renderProviders(readings, errors, median, isDemo);
@@ -501,7 +497,7 @@ function applyConsultationResult(entry) {
     }
     if ($("confidence-desc")) {
       $("confidence-desc").textContent =
-        "No fue posible reunir al menos dos pronósticos válidos para emitir una temperatura confiable.";
+        "No fue posible reunir al menos dos pronósticos válidos para emitir una temperatura de consenso.";
     }
 
     if ($("alert-card")) $("alert-card").classList.remove("hidden");
@@ -551,8 +547,8 @@ function renderRecentList() {
         pill = itemDemo
           ? `<span class="mini-pill pill-sky">Demostración</span>`
           : s.within_threshold && !s.partial_coverage
-            ? `<span class="mini-pill pill-green">Alta confianza</span>`
-            : `<span class="mini-pill pill-sky">Moderada</span>`;
+            ? `<span class="mini-pill pill-green">En acuerdo</span>`
+            : `<span class="mini-pill pill-sky">${s.within_threshold ? "Acuerdo parcial" : "Divergentes"}</span>`;
       }
       return `
         <button type="button" class="recent-item ${active}" data-id="${escapeHtml(item.id)}">
@@ -684,7 +680,7 @@ function clearDailyReportDisplay(dayStr) {
   $("rep-count").textContent = "—";
   $("rep-within-note").textContent = "En acuerdo: —";
   $("rep-partial").textContent = "—";
-  $("rep-ratio-note").textContent = "Porcentaje de pronósticos dentro del margen óptimo de 3.0 °C.";
+  $("rep-ratio-note").textContent = "Porcentaje de consultas con rango entre fuentes ≤ 3 °C; no mide exactitud.";
   $("rep-updated").textContent = `Consultando ${dayStr}…`;
   if ($("report-error")) $("report-error").classList.add("hidden");
   if ($("rep-truncated-banner")) $("rep-truncated-banner").classList.add("hidden");
@@ -777,7 +773,7 @@ async function loadDailyReport(dayStr) {
         truncBanner.classList.remove("hidden");
       }
     } else {
-      $("rep-ratio-note").textContent = "Porcentaje de pronósticos dentro del margen óptimo de 3.0 °C.";
+      $("rep-ratio-note").textContent = "Porcentaje de consultas con rango entre fuentes ≤ 3 °C; no mide exactitud.";
       if (truncBanner) truncBanner.classList.add("hidden");
     }
   } catch (err) {
