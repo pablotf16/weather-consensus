@@ -593,3 +593,119 @@ test("HTTP 503 & network error do not auto-retry; manual retry and manual form s
     },
   });
 });
+
+test("releases inFlightPromise before daily report finishes so manual submit is not blocked", async () => {
+  let consultaCalls = 0;
+  const pendingReportResolvers = [];
+
+  const fetchImpl = async (url) => {
+    if (url === "/api/config") {
+      return jsonResponse({
+        env: "local",
+        empresa: "acme",
+        actor: "local-user",
+        adapter_mode: "fixture",
+      });
+    }
+    if (url.startsWith("/api/reportes")) {
+      return new Promise((resolve) => {
+        pendingReportResolvers.push(resolve);
+      });
+    }
+    if (url === "/api/consultas") {
+      consultaCalls += 1;
+      return jsonResponse(makeFull200Envelope());
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const harness = createHarness({ fetchImpl, disableAutoBoot: true });
+  const bootPromise = harness.app.bootstrapApp();
+
+  // Wait for /api/config and the first POST /api/consultas to finish while GET /api/reportes stays pending.
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  assert.equal(consultaCalls, 1);
+  assert.equal(pendingReportResolvers.length, 1);
+  assert.equal(harness.$("btn-consultar").disabled, false);
+
+  harness.$("input-lat").value = "-33.0472";
+  harness.$("input-lon").value = "-71.6127";
+  const submitPromise = harness.$("search-form").dispatchEvent({ type: "submit" });
+
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  assert.equal(
+    consultaCalls,
+    2,
+    "Second POST /api/consultas must fire immediately before first GET /api/reportes resolves",
+  );
+
+  while (pendingReportResolvers.length > 0) {
+    const resolveReport = pendingReportResolvers.shift();
+    resolveReport(jsonResponse(makeReportEnvelope()));
+  }
+  await Promise.all([bootPromise, submitPromise]);
+});
+
+test("shows fixture demo banner, provider attribution, truncated report banner, and clears KPIs on report error", async () => {
+  let reportShouldFail = false;
+
+  const fetchImpl = async (url) => {
+    if (url === "/api/config") {
+      return jsonResponse({
+        env: "aws",
+        empresa: "acme",
+        actor: "local-user",
+        adapter_mode: "real",
+      });
+    }
+    if (url.startsWith("/api/reportes")) {
+      if (reportShouldFail) {
+        return jsonResponse({ error: "Upstream unavailable" }, 500);
+      }
+      const report = makeReportEnvelope();
+      report.data.count = 100;
+      report.data.limit = 100;
+      report.data.truncated = true;
+      return jsonResponse(report);
+    }
+    if (url === "/api/consultas") {
+      const envelope = makeFull200Envelope();
+      envelope.data.raw = {
+        ...envelope.data.raw,
+        adapter: "fixture",
+        fallback_reason: "synthetic",
+        readings: [
+          { source: "source_1", provider: "open_meteo", temperature_c: 21.0, valid: true },
+          { source: "source_2", provider: "weatherapi", temperature_c: 21.5, valid: true },
+          { source: "source_3", provider: "met_norway", temperature_c: 22.0, valid: true },
+        ],
+      };
+      return jsonResponse(envelope);
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const harness = createHarness({ fetchImpl, disableAutoBoot: true });
+  await harness.app.bootstrapApp();
+
+  assert.equal(harness.$("demo-data-banner").classList.contains("hidden"), false);
+  assert.equal(harness.$("confidence-badge").textContent.includes("Alta confianza"), false);
+  assert.equal(harness.$("providers-grid").innerHTML.includes("WeatherAPI"), true);
+  assert.equal(harness.$("providers-grid").innerHTML.includes("MET Norway / ECMWF"), false);
+  assert.equal(harness.$("rep-truncated-banner").classList.contains("hidden"), false);
+  assert.notEqual(harness.$("rep-count").textContent, "—");
+
+  reportShouldFail = true;
+  harness.$("report-day").value = "2026-12-12";
+  harness.$("report-day").dispatchEvent({ type: "change", target: harness.$("report-day") });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(harness.$("report-error").classList.contains("hidden"), false);
+  assert.equal(harness.$("rep-count").textContent, "—");
+});

@@ -110,10 +110,13 @@
         <span id="loading-text">Consultando pronóstico actual…</span>
       </div>
 
+      <div id="demo-data-banner" class="demo-banner hidden" role="status">
+        <strong>Datos de demostración:</strong> esta respuesta proviene de lecturas simuladas y no corresponde a un pronóstico operativo real.
+      </div>
+
       <div id="partial-coverage-banner" class="partial-banner hidden" role="status">
         <strong>Cobertura parcial (2 de 3 fuentes activas):</strong> consenso calculado con los dos proveedores disponibles.
       </div>
-
       <div class="consensus-main">
         <div class="consensus-left">
           <div class="sun-badge-wrap" aria-hidden="true">
@@ -212,6 +215,8 @@
         </div>
 
         <div class="rel-kpis">
+          <div id="report-error" class="report-error hidden" role="alert"></div>
+          <div id="rep-truncated-banner" class="truncated-banner hidden" role="status"></div>
           <div class="rel-tile rel-tile-wide">
             <div class="rel-tile-top">
               <span>Índice de acuerdo diario</span>

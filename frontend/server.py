@@ -199,6 +199,116 @@ def resolve_static_asset(request_path: str) -> Path | None:
     return candidate
 
 
+def _allowed_hostnames(bound_host: str) -> set[str]:
+    """Return lowercase hostnames accepted for the server's bound interface."""
+    normalized = (bound_host or "").strip("[]").lower()
+    if normalized in ("127.0.0.1", "localhost", "::1", ""):
+        return {"127.0.0.1", "localhost", "::1"}
+    return {normalized}
+
+
+def _parse_host_header(raw_host: str) -> tuple[str, int] | None:
+    """Parse an HTTP Host header into (lowercase_hostname, port)."""
+    host_str = raw_host.strip()
+    if not host_str or any(ch.isspace() for ch in host_str) or "/" in host_str or "@" in host_str:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{host_str}")
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not hostname:
+        return None
+    return hostname.lower(), (port if port is not None else 80)
+
+
+def _validate_local_request(
+    handler: BaseHTTPRequestHandler, *, require_json: bool
+) -> tuple[int, dict[str, Any]] | None:
+    """Validate Host, Origin/Referer, Sec-Fetch-Site, and Content-Type before proxying."""
+    server_addr = getattr(handler.server, "server_address", ("127.0.0.1", 8080))
+    bound_host = str(server_addr[0])
+    bound_port = int(server_addr[1])
+    allowed = _allowed_hostnames(bound_host)
+
+    host_header = handler.headers.get("Host") or ""
+    parsed_host = _parse_host_header(host_header)
+    if parsed_host is None or parsed_host[0] not in allowed or parsed_host[1] != bound_port:
+        return HTTPStatus.FORBIDDEN, {
+            "ok": False,
+            "error": "FORBIDDEN_HOST",
+            "cause": "Untrusted Host header",
+        }
+
+    origin_header = handler.headers.get("Origin")
+    if origin_header is not None:
+        try:
+            parsed_origin = urllib.parse.urlsplit(origin_header.strip())
+            origin_host = parsed_origin.hostname.lower() if parsed_origin.hostname else ""
+            origin_port = parsed_origin.port if parsed_origin.port is not None else 80
+        except ValueError:
+            parsed_origin = None
+            origin_host = ""
+            origin_port = -1
+        if (
+            parsed_origin is None
+            or parsed_origin.scheme != "http"
+            or origin_host not in allowed
+            or origin_port != bound_port
+            or parsed_origin.path not in ("", "/")
+            or parsed_origin.query
+            or parsed_origin.fragment
+        ):
+            return HTTPStatus.FORBIDDEN, {
+                "ok": False,
+                "error": "FORBIDDEN_ORIGIN",
+                "cause": "Cross-origin request rejected",
+            }
+
+    fetch_site = handler.headers.get("Sec-Fetch-Site")
+    if fetch_site is not None and fetch_site.strip().lower() not in ("same-origin", "none"):
+        return HTTPStatus.FORBIDDEN, {
+            "ok": False,
+            "error": "FORBIDDEN_FETCH_SITE",
+            "cause": "Cross-site fetch rejected",
+        }
+
+    referer_header = handler.headers.get("Referer")
+    if origin_header is None and referer_header is not None:
+        try:
+            parsed_ref = urllib.parse.urlsplit(referer_header.strip())
+            ref_host = parsed_ref.hostname.lower() if parsed_ref.hostname else ""
+            ref_port = parsed_ref.port if parsed_ref.port is not None else 80
+        except ValueError:
+            parsed_ref = None
+            ref_host = ""
+            ref_port = -1
+        if (
+            parsed_ref is None
+            or parsed_ref.scheme != "http"
+            or ref_host not in allowed
+            or ref_port != bound_port
+        ):
+            return HTTPStatus.FORBIDDEN, {
+                "ok": False,
+                "error": "FORBIDDEN_ORIGIN",
+                "cause": "Cross-origin Referer rejected",
+            }
+
+    if require_json:
+        raw_ct = handler.headers.get("Content-Type") or ""
+        media_type = raw_ct.split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            return HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {
+                "ok": False,
+                "error": "UNSUPPORTED_MEDIA_TYPE",
+                "cause": "Content-Type must be application/json",
+            }
+
+    return None
+
+
 def make_handler(settings: ProxySettings) -> type[BaseHTTPRequestHandler]:
     """Build an HTTP handler bound to the provided ProxySettings."""
 
@@ -223,6 +333,10 @@ def make_handler(settings: ProxySettings) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path == "/api/config":
+                rejection = _validate_local_request(self, require_json=False)
+                if rejection is not None:
+                    self._send_json(*rejection)
+                    return
                 refresh = urllib.parse.parse_qs(parsed.query).get("refresh") == ["1"]
                 info = settings.resolve_targets(refresh=refresh)
                 info["server_time_utc"] = datetime.now(timezone.utc).isoformat()
@@ -230,6 +344,10 @@ def make_handler(settings: ProxySettings) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path == "/api/reportes":
+                rejection = _validate_local_request(self, require_json=False)
+                if rejection is not None:
+                    self._send_json(*rejection)
+                    return
                 params = urllib.parse.parse_qs(parsed.query)
                 status, envelope = execute_reporte_proxy(settings, params)
                 self._send_json(status, envelope)
@@ -273,6 +391,11 @@ def make_handler(settings: ProxySettings) -> type[BaseHTTPRequestHandler]:
                     HTTPStatus.NOT_FOUND,
                     {"ok": False, "error": "NOT_FOUND", "cause": f"Unknown route {parsed.path}"},
                 )
+                return
+
+            rejection = _validate_local_request(self, require_json=True)
+            if rejection is not None:
+                self._send_json(*rejection)
                 return
 
             try:

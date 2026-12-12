@@ -7,11 +7,40 @@ const DEFAULT_LOCATION = Object.freeze({
   lon: -70.6693,
 });
 
-const PROVIDERS = {
-  source_1: { title: "Open-Meteo", subtitle: "Modelo numérico GFS" },
-  source_2: { title: "MET Norway", subtitle: "Modelo europeo ECMWF" },
-  source_3: { title: "WeatherAPI", subtitle: "Pronóstico horario comercial" },
+const KNOWN_PROVIDERS = {
+  open_meteo_gfs: { title: "Open-Meteo", subtitle: "Modelo numérico GFS" },
+  open_meteo: { title: "Open-Meteo", subtitle: "Proveedor meteorológico" },
+  met_norway: { title: "MET Norway", subtitle: "Modelo europeo ECMWF" },
+  weatherapi: { title: "WeatherAPI", subtitle: "Pronóstico horario comercial" },
+  openweather: { title: "OpenWeather", subtitle: "Proveedor meteorológico" },
 };
+
+const SLOT_LABELS = {
+  source_1: "Fuente 1",
+  source_2: "Fuente 2",
+  source_3: "Fuente 3",
+};
+
+function describeProvider(reading, slot, isDemo) {
+  const providerId = reading && reading.provider ? String(reading.provider).trim() : "";
+  const known = providerId ? KNOWN_PROVIDERS[providerId] : null;
+  if (known) {
+    return {
+      title: known.title,
+      subtitle: isDemo ? `Fuente de demostración (${providerId})` : known.subtitle,
+    };
+  }
+  if (providerId) {
+    return {
+      title: providerId,
+      subtitle: isDemo ? "Fuente de demostración" : "Proveedor consultado",
+    };
+  }
+  return {
+    title: SLOT_LABELS[slot] || slot,
+    subtitle: isDemo ? "Fuente de demostración" : "Proveedor meteorológico",
+  };
+}
 
 const STATION_NAMES = {
   "-33.4489,-70.6693": "Santiago Centro",
@@ -25,6 +54,8 @@ const state = {
   empresa: "",
   activeDay: "",
   dailyReport: null,
+  dailyReportDay: null,
+  reportRequestSeq: 0,
   history: [],
   activeId: null,
   eventsBound: false,
@@ -138,13 +169,13 @@ function renderIdleProviders() {
   if (!grid) return;
   grid.innerHTML = ["source_1", "source_2", "source_3"]
     .map((slot) => {
-      const meta = PROVIDERS[slot];
+      const label = SLOT_LABELS[slot] || slot;
       return `
         <article class="provider-card">
           <div class="prov-top">
             <div>
-              <div class="prov-name">${escapeHtml(meta.title)}</div>
-              <div class="prov-sub">${escapeHtml(meta.subtitle)}</div>
+              <div class="prov-name">${escapeHtml(label)}</div>
+              <div class="prov-sub">Proveedor meteorológico</div>
             </div>
             <span class="mini-pill pill-gray">En espera</span>
           </div>
@@ -166,13 +197,13 @@ function renderSkeletonProviders() {
   if (!grid) return;
   grid.innerHTML = ["source_1", "source_2", "source_3"]
     .map((slot) => {
-      const meta = PROVIDERS[slot];
+      const label = SLOT_LABELS[slot] || slot;
       return `
         <article class="provider-card is-skeleton" aria-hidden="true">
           <div class="prov-top">
             <div>
-              <div class="prov-name">${escapeHtml(meta.title)}</div>
-              <div class="prov-sub">${escapeHtml(meta.subtitle)}</div>
+              <div class="prov-name">${escapeHtml(label)}</div>
+              <div class="prov-sub">Proveedor meteorológico</div>
             </div>
             <span class="mini-pill pill-gray">Consultando…</span>
           </div>
@@ -218,7 +249,7 @@ function setLoadingState(isLoading) {
   }
 }
 
-function renderProviders(readings, errors, medianC) {
+function renderProviders(readings, errors, medianC, isDemo = false) {
   const bySource = {};
   for (const r of readings || []) {
     if (r && r.source) bySource[r.source] = r;
@@ -230,8 +261,8 @@ function renderProviders(readings, errors, medianC) {
 
   $("providers-grid").innerHTML = ["source_1", "source_2", "source_3"]
     .map((slot) => {
-      const meta = PROVIDERS[slot];
       const r = bySource[slot];
+      const meta = describeProvider(r, slot, isDemo);
       if (r) {
         const temp = Number(r.temperature_c);
         const delta = typeof medianC === "number" ? temp - medianC : null;
@@ -252,7 +283,7 @@ function renderProviders(readings, errors, medianC) {
               </div>
               <div class="prov-badges">
                 ${optBadge}
-                <span class="mini-pill pill-green">Disponible</span>
+                <span class="mini-pill pill-green">${isDemo ? "Simulada" : "Disponible"}</span>
               </div>
             </div>
             <div class="prov-temp-row">
@@ -277,8 +308,8 @@ function renderProviders(readings, errors, medianC) {
         <article class="provider-card is-down">
           <div class="prov-top">
             <div>
-              <div class="prov-name">${escapeHtml(meta.title)}</div>
-              <div class="prov-sub">${escapeHtml(meta.subtitle)}</div>
+              <div class="prov-name">${escapeHtml(SLOT_LABELS[slot] || slot)}</div>
+              <div class="prov-sub">Sin respuesta</div>
             </div>
             <span class="mini-pill pill-coral">No disponible</span>
           </div>
@@ -292,7 +323,7 @@ function renderProviders(readings, errors, medianC) {
     .join("");
 }
 
-function renderConvergenceChart(readings, medianC, withinThreshold) {
+function renderConvergenceChart(readings, medianC, withinThreshold, isDemo = false) {
   const wrap = $("convergence-svg-wrap");
   if (!Array.isArray(readings) || readings.length < 2 || typeof medianC !== "number") {
     wrap.innerHTML = `<div class="conv-empty">Sin lecturas suficientes para trazar la convergencia.</div>`;
@@ -342,7 +373,7 @@ function renderConvergenceChart(readings, medianC, withinThreshold) {
       counts[key] = idx + 1;
       const px = xOf(val);
       const py = trackY + (idx % 2 === 0 ? 0 : -13);
-      const name = (PROVIDERS[r.source] && PROVIDERS[r.source].title) || r.source;
+      const name = describeProvider(r, r.source, isDemo).title;
       const shortName = name.split(" ")[0];
       return `
         <g>
@@ -388,8 +419,12 @@ function applyConsultationResult(entry) {
   const retrievedUtcEl = $("hero-retrieved-utc");
   const requestIdEl = $("hero-request-id");
 
+  const demoBanner = $("demo-data-banner");
+  const isDemo = Boolean(raw && raw.adapter === "fixture");
+
   if (status === 200 && summary) {
     if ($("alert-card")) $("alert-card").classList.add("hidden");
+    if (demoBanner) demoBanner.classList.toggle("hidden", !isDemo);
     const median = Number(summary.median_c);
     const range = Number(summary.range_c);
     const within = Boolean(summary.within_threshold);
@@ -423,7 +458,11 @@ function applyConsultationResult(entry) {
     const badge = $("confidence-badge");
     const desc = $("confidence-desc");
     if (badge && desc) {
-      if (within && !partial) {
+      if (isDemo) {
+        badge.className = "confidence-pill conf-demo";
+        badge.textContent = "Datos de demostración";
+        desc.textContent = `Lecturas de demostración (variación simulada de ${range.toFixed(1)} °C entre ${valid} de 3 fuentes). No corresponde a un pronóstico operativo.`;
+      } else if (within && !partial) {
         badge.className = "confidence-pill conf-high";
         badge.textContent = "Alta confianza";
         desc.textContent = `Los tres proveedores coinciden dentro del margen óptimo de 3.0 °C (variación de ${range.toFixed(1)} °C).`;
@@ -442,9 +481,10 @@ function applyConsultationResult(entry) {
       }
     }
 
-    renderConvergenceChart(readings, median, within);
-    renderProviders(readings, errors, median);
+    renderConvergenceChart(readings, median, within, isDemo);
+    renderProviders(readings, errors, median, isDemo);
   } else {
+    if (demoBanner) demoBanner.classList.add("hidden");
     if ($("hero-median")) $("hero-median").textContent = "—";
     if ($("hero-meta")) $("hero-meta").textContent = locationText;
     if ($("hero-range")) $("hero-range").textContent = "—";
@@ -485,8 +525,8 @@ function applyConsultationResult(entry) {
           : "Intenta nuevamente en unos segundos o verifica los datos ingresados.");
     }
 
-    renderConvergenceChart([], null, false);
-    renderProviders(data.readings || [], data.errors || [], null);
+    renderConvergenceChart([], null, false, false);
+    renderProviders(data.readings || [], data.errors || [], null, false);
   }
 
   renderRecentList();
@@ -506,9 +546,11 @@ function renderRecentList() {
       let tempStr = "N/D";
       if (item.status === 200 && item.data.summary) {
         const s = item.data.summary;
+        const itemDemo = Boolean(item.data.raw && item.data.raw.adapter === "fixture");
         tempStr = `${Number(s.median_c).toFixed(1)} °C`;
-        pill =
-          s.within_threshold && !s.partial_coverage
+        pill = itemDemo
+          ? `<span class="mini-pill pill-sky">Demostración</span>`
+          : s.within_threshold && !s.partial_coverage
             ? `<span class="mini-pill pill-green">Alta confianza</span>`
             : `<span class="mini-pill pill-sky">Moderada</span>`;
       }
@@ -609,6 +651,9 @@ function executeForecastQuery(options = {}) {
       };
       applyConsultationResult(resultEntry);
     } finally {
+      if (state.inFlightPromise === run) {
+        state.inFlightPromise = null;
+      }
       setLoadingState(false);
     }
 
@@ -620,11 +665,7 @@ function executeForecastQuery(options = {}) {
   })();
 
   state.inFlightPromise = run;
-  return run.finally(() => {
-    if (state.inFlightPromise === run) {
-      state.inFlightPromise = null;
-    }
-  });
+  return run;
 }
 
 async function handleSearchSubmit(e) {
@@ -634,24 +675,82 @@ async function handleSearchSubmit(e) {
   return executeForecastQuery({ source: "manual" });
 }
 
+function clearDailyReportDisplay(dayStr) {
+  $("rep-ratio-pct").textContent = "—%";
+  const bar = $("rep-ratio-bar");
+  bar.style.width = "0%";
+  bar.style.background = "#cbd5e1";
+  $("rep-avg-range").textContent = "— °C";
+  $("rep-count").textContent = "—";
+  $("rep-within-note").textContent = "En acuerdo: —";
+  $("rep-partial").textContent = "—";
+  $("rep-ratio-note").textContent = "Porcentaje de pronósticos dentro del margen óptimo de 3.0 °C.";
+  $("rep-updated").textContent = `Consultando ${dayStr}…`;
+  if ($("report-error")) $("report-error").classList.add("hidden");
+  if ($("rep-truncated-banner")) $("rep-truncated-banner").classList.add("hidden");
+}
+
+function showDailyReportError(dayStr, message) {
+  $("rep-ratio-pct").textContent = "—%";
+  const bar = $("rep-ratio-bar");
+  bar.style.width = "0%";
+  bar.style.background = "#cbd5e1";
+  $("rep-avg-range").textContent = "— °C";
+  $("rep-count").textContent = "—";
+  $("rep-within-note").textContent = "En acuerdo: —";
+  $("rep-partial").textContent = "—";
+  $("rep-updated").textContent = `Error al consultar ${dayStr}`;
+  if ($("rep-truncated-banner")) $("rep-truncated-banner").classList.add("hidden");
+  const errEl = $("report-error");
+  if (errEl) {
+    errEl.textContent = `No se pudo obtener el reporte del ${dayStr}: ${message}`;
+    errEl.classList.remove("hidden");
+  }
+}
+
 async function loadDailyReport(dayStr) {
+  const reqSeq = ++state.reportRequestSeq;
   state.activeDay = dayStr;
+  state.dailyReport = null;
+  state.dailyReportDay = null;
   $("report-day").value = dayStr;
+  clearDailyReportDisplay(dayStr);
 
   try {
     const qs = new URLSearchParams({ day: dayStr });
     const res = await fetch(`/api/reportes?${qs.toString()}`);
     const envelope = await res.json();
-    if (envelope.upstream_status !== 200 || !envelope.data) return;
+    if (reqSeq !== state.reportRequestSeq || state.activeDay !== dayStr) {
+      return;
+    }
+
+    if (envelope.upstream_status !== 200 || !envelope.data) {
+      const cause =
+        (envelope.data && envelope.data.cause) ||
+        envelope.cause ||
+        `HTTP ${envelope.upstream_status ?? res.status}`;
+      showDailyReportError(dayStr, cause);
+      return;
+    }
 
     const rep = envelope.data;
+    if (rep.day && rep.day !== dayStr) {
+      showDailyReportError(dayStr, `La respuesta corresponde a ${rep.day} y no a ${dayStr}.`);
+      return;
+    }
+
     state.dailyReport = rep;
+    state.dailyReportDay = dayStr;
+    if ($("report-error")) $("report-error").classList.add("hidden");
+
     if (rep.empresa) {
       state.empresa = rep.empresa;
       $("hdr-empresa").textContent = rep.empresa;
     }
 
     const count = Number(rep.count ?? 0);
+    const limit = Number(rep.limit ?? 100);
+    const truncated = Boolean(rep.truncated);
     const ratio = Number(rep.within_3c_ratio ?? 0);
     const avgRange = Number(rep.avg_range_c ?? 0);
     const withinCount = Number(rep.within_3c_count ?? 0);
@@ -665,12 +764,27 @@ async function loadDailyReport(dayStr) {
       count === 0 ? "#cbd5e1" : ratio >= 0.8 ? "#059669" : ratio >= 0.5 ? "#d97706" : "#e11d48";
 
     $("rep-avg-range").textContent = `${avgRange.toFixed(2)} °C`;
-    $("rep-count").textContent = String(count);
+    $("rep-count").textContent = truncated ? `${count} / ${limit}` : String(count);
     $("rep-within-note").textContent = `En acuerdo (≤ 3 °C): ${withinCount}`;
     $("rep-partial").textContent = String(partialCount);
     $("rep-updated").textContent = `Actualizado: ${formatUtcPretty(rep.generated_at_utc)}`;
-  } catch (_) {
-    // Keep current summary if transient error occurs
+
+    const truncBanner = $("rep-truncated-banner");
+    if (truncated) {
+      $("rep-ratio-note").textContent = `Muestra parcial: primeros ${count} de ${limit} registros permitidos.`;
+      if (truncBanner) {
+        truncBanner.textContent = `Reporte truncado: se analizaron solo los primeros ${count} registros (límite diario ${limit}). Existen más consultas en esta fecha.`;
+        truncBanner.classList.remove("hidden");
+      }
+    } else {
+      $("rep-ratio-note").textContent = "Porcentaje de pronósticos dentro del margen óptimo de 3.0 °C.";
+      if (truncBanner) truncBanner.classList.add("hidden");
+    }
+  } catch (err) {
+    if (reqSeq !== state.reportRequestSeq || state.activeDay !== dayStr) {
+      return;
+    }
+    showDailyReportError(dayStr, String(err && err.message ? err.message : err));
   }
 }
 
@@ -688,11 +802,12 @@ function downloadFile(filename, mime, content) {
 
 function exportJson() {
   const day = state.activeDay || todayUtc();
+  const reportForDay = state.dailyReportDay === day ? state.dailyReport : null;
   const payload = {
     exported_at_utc: new Date().toISOString(),
     empresa: state.empresa,
     day,
-    daily_report: state.dailyReport,
+    daily_report: reportForDay,
     consultations: state.history.map((h) => h.data),
   };
   downloadFile(
@@ -708,15 +823,17 @@ function csvCell(val) {
 
 function exportCsv() {
   const day = state.activeDay || todayUtc();
-  const rep = state.dailyReport;
+  const rep = state.dailyReportDay === day ? state.dailyReport : null;
   const lines = [];
-  lines.push(["empresa", "day", "count", "within_3c_count", "within_3c_ratio", "avg_range_c", "partial_coverage_count", "s3_report_key", "request_id"].map(csvCell).join(","));
+  lines.push(["empresa", "day", "count", "limit", "truncated", "within_3c_count", "within_3c_ratio", "avg_range_c", "partial_coverage_count", "s3_report_key", "request_id"].map(csvCell).join(","));
   if (rep) {
     lines.push(
       [
         rep.empresa,
         rep.day,
         rep.count,
+        rep.limit ?? 100,
+        Boolean(rep.truncated),
         rep.within_3c_count,
         rep.within_3c_ratio,
         rep.avg_range_c,
