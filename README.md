@@ -33,7 +33,6 @@ flowchart LR
 
 ```text
 weather-consensus/
-├── .antigravity/rules.md       # Reglas de arquitectura para agentes
 ├── AGENTS.md                   # Contexto del proyecto
 ├── README.md                   # Guía principal de uso y despliegue
 ├── docs/
