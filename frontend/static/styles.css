@@ -733,15 +733,6 @@ body {
   gap: 0.35rem;
 }
 
-.leg-band {
-  display: inline-block;
-  width: 14px;
-  height: 9px;
-  border-radius: 3px;
-  background: #d1fae5;
-  border: 1px solid #34d399;
-}
-
 .leg-range {
   display: inline-block;
   width: 14px;

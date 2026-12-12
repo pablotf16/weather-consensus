@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone, timedelta
 import importlib.util
 import json
+import math
 import os
 import shutil
 from pathlib import Path
@@ -79,6 +80,9 @@ def main():
     local_environment()
     evidence = args.output.expanduser().resolve()
     evidence.parent.mkdir(parents=True, exist_ok=True)
+    if args.persistencia and not evidence.is_file():
+        raise SystemExit(
+            f"No se encontró la evidencia en {evidence}; ejecuta primero la demo sin --persistencia.")
     out = outputs()
     api = local_api_endpoint(out["api_endpoint"])
     spec = importlib.util.spec_from_file_location("wc_flow", REPO / "scripts/test_flow.py")
@@ -117,7 +121,7 @@ def main():
         for record in saved["consultas"]:
             verify_record(record)
         report, _ = request("GET", f"/reportes?day={saved['dia_base']}")
-        require(report["count"] == 3 and report["avg_range_c"] == 4.67,
+        require(report["count"] == 3 and math.isclose(report["avg_range_c"], 4.67, abs_tol=1e-6),
                 f"Reporte después del reinicio incorrecto: {report}")
         saved["persistencia_tras_reinicio"] = True
         saved["fecha_verificacion_persistencia_utc"] = datetime.now(timezone.utc).isoformat()
@@ -154,7 +158,9 @@ def main():
         results["latencias_ms"][case] = latency
     report, latency = request("GET", f"/reportes?day={day}")
     require(report["count"] == 3, f"Se esperaba 3 registros: {report}")
-    require(report["avg_range_c"] == 4.67 and report["within_3c_ratio"] == .6667,
+    require(report["count"] == 3
+            and math.isclose(report["avg_range_c"], 4.67, abs_tol=1e-6)
+            and math.isclose(report["within_3c_ratio"], 0.6667, abs_tol=1e-6),
             f"Agregados incorrectos: {report}")
     stored = json.loads(s3.get_object(Bucket=out["s3_bucket_name"],
                                      Key=report["s3_report_key"])["Body"].read())

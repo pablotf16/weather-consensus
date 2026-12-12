@@ -374,7 +374,8 @@ function renderConvergenceChart(readings, medianC, withinThreshold, isDemo = fal
       return `
         <g>
           <circle cx="${px.toFixed(1)}" cy="${py}" r="6.5" fill="#ffffff" stroke="#0284c7" stroke-width="2.5" />
-          <text x="${px.toFixed(1)}" y="${12 + labelIndex * 14}" text-anchor="middle" fill="#0f172a" font-size="11" font-weight="700" font-family="sans-serif">
+          <text x="${px.toFixed(1)}" y="${12 + labelIndex * 14}" text-anchor="middle" fill="#0f172a" font-size="11" font-weight="700" font-family="sans-serif"
+                paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">
             ${escapeHtml(shortName)} ${val.toFixed(1)}°
           </text>
         </g>`;
@@ -463,7 +464,7 @@ function applyConsultationResult(entry) {
       } else if (partial && within) {
         badge.className = "confidence-pill conf-moderate";
         badge.textContent = "Acuerdo parcial · 2 fuentes";
-        desc.textContent = `Operando con ${valid} de 3 fuentes activas; ambas convergen dentro del margen de 3.0 °C.`;
+        desc.textContent = `Operando con ${valid} de 3 fuentes activas; ambas convergen dentro del umbral de 3.0 °C.`;
       } else if (!within && partial) {
         badge.className = "confidence-pill conf-moderate";
         badge.textContent = "Precaución · Alta dispersión y respaldo parcial";
@@ -471,7 +472,7 @@ function applyConsultationResult(entry) {
       } else {
         badge.className = "confidence-pill conf-moderate";
         badge.textContent = "Fuentes divergentes";
-        desc.textContent = `Los proveedores muestran una diferencia de ${range.toFixed(1)} °C (superior al margen de 3.0 °C).`;
+        desc.textContent = `Los proveedores muestran una diferencia de ${range.toFixed(1)} °C (superior al umbral de 3.0 °C).`;
       }
     }
 
