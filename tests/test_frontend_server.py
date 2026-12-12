@@ -131,6 +131,10 @@ class TestFrontendServer(unittest.TestCase):
                 html = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200)
                 self.assertIn("Pronóstico de Consenso", html)
+                self.assertIn('id="loading-banner"', html)
+                self.assertIn('id="partial-coverage-banner"', html)
+                self.assertIn('id="hero-request-id"', html)
+                self.assertIn('id="btn-retry"', html)
                 self.assertIn('id="demo-data-banner"', html)
                 self.assertIn('id="report-error"', html)
                 self.assertIn('id="rep-truncated-banner"', html)
@@ -177,6 +181,20 @@ class TestFrontendServer(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_frontend_autoload_behavior_suite(self) -> None:
+        result = subprocess.run(
+            ["node", "--test", "tests/test_frontend_autoload.mjs"],
+            cwd=dashboard_server.ROOT_DIR,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"Node autoload suite failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+        )
 
     def test_origin_host_fetch_site_and_content_type_reject_before_signing(self) -> None:
         settings = dashboard_server.ProxySettings(
@@ -284,6 +302,7 @@ class StubEl {
   }
   get className() { return this._cls; }
   set className(v) { this._cls = String(v); }
+  setAttribute(name, value) { (this.attributes ||= {})[name] = String(value); }
   addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); }
   appendChild() {} remove() {}
   querySelectorAll() { return []; }
@@ -299,6 +318,7 @@ for (const m of html.matchAll(/<([a-z0-9-]+)\b([^>]*)>/gi)) {
 }
 let downloadedCsv = "";
 const doc = {
+  readyState: "loading",
   addEventListener() {},
   getElementById: (id) => els.get(id) || null,
   createElement: () => new StubEl("tmp"),

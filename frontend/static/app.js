@@ -1,5 +1,12 @@
 "use strict";
 
+const DEFAULT_LOCATION = Object.freeze({
+  label: "Santiago Centro",
+  optionValue: "Santiago Centro|-33.4489|-70.6693",
+  lat: -33.4489,
+  lon: -70.6693,
+});
+
 const KNOWN_PROVIDERS = {
   open_meteo_gfs: { title: "Open-Meteo", subtitle: "Modelo numérico GFS" },
   open_meteo: { title: "Open-Meteo", subtitle: "Proveedor meteorológico" },
@@ -51,6 +58,9 @@ const state = {
   reportRequestSeq: 0,
   history: [],
   activeId: null,
+  eventsBound: false,
+  initialAutoLoadStarted: false,
+  inFlightPromise: null,
 };
 
 function $(id) {
@@ -87,8 +97,21 @@ function formatLocation(lat, lon) {
   return STATION_NAMES[key] ? `${STATION_NAMES[key]} (${lat.toFixed(2)}, ${lon.toFixed(2)})` : `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
 }
 
+function getAlignedCurrentUtc(now = new Date()) {
+  const dt = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const date = dt.toISOString().slice(0, 10);
+  const hh = String(dt.getUTCHours()).padStart(2, "0");
+  const hour = `${hh}:00:00Z`;
+  return {
+    date,
+    hour,
+    targetTimeUtc: `${date}T${hour}`,
+  };
+}
+
 function initTimeInputs() {
   const hourSel = $("input-hour");
+  if (!hourSel) return;
   hourSel.innerHTML = "";
   for (let h = 0; h < 24; h += 1) {
     const hh = String(h).padStart(2, "0");
@@ -100,12 +123,32 @@ function initTimeInputs() {
   setNowUtc();
 }
 
-function setNowUtc() {
-  const now = new Date();
-  const dayStr = now.toISOString().slice(0, 10);
-  const hh = String(now.getUTCHours()).padStart(2, "0");
-  $("input-date").value = dayStr;
-  $("input-hour").value = `${hh}:00:00Z`;
+function setNowUtc(now = new Date()) {
+  const aligned = getAlignedCurrentUtc(now);
+  const dateInput = $("input-date");
+  const hourInput = $("input-hour");
+  if (dateInput) dateInput.value = aligned.date;
+  if (hourInput) hourInput.value = aligned.hour;
+  return aligned;
+}
+
+function syncDefaultInputs(now = new Date()) {
+  const aligned = getAlignedCurrentUtc(now);
+  const locSel = $("input-location");
+  const latInput = $("input-lat");
+  const lonInput = $("input-lon");
+  const dateInput = $("input-date");
+  const hourInput = $("input-hour");
+  const customCoords = $("custom-coords");
+
+  if (locSel) locSel.value = DEFAULT_LOCATION.optionValue;
+  if (latInput) latInput.value = String(DEFAULT_LOCATION.lat);
+  if (lonInput) lonInput.value = String(DEFAULT_LOCATION.lon);
+  if (customCoords) customCoords.classList.add("hidden");
+  if (dateInput) dateInput.value = aligned.date;
+  if (hourInput) hourInput.value = aligned.hour;
+
+  return aligned;
 }
 
 async function loadServiceStatus() {
@@ -122,7 +165,9 @@ async function loadServiceStatus() {
 }
 
 function renderIdleProviders() {
-  $("providers-grid").innerHTML = ["source_1", "source_2", "source_3"]
+  const grid = $("providers-grid");
+  if (!grid) return;
+  grid.innerHTML = ["source_1", "source_2", "source_3"]
     .map((slot) => {
       const label = SLOT_LABELS[slot] || slot;
       return `
@@ -145,6 +190,63 @@ function renderIdleProviders() {
         </article>`;
     })
     .join("");
+}
+
+function renderSkeletonProviders() {
+  const grid = $("providers-grid");
+  if (!grid) return;
+  grid.innerHTML = ["source_1", "source_2", "source_3"]
+    .map((slot) => {
+      const label = SLOT_LABELS[slot] || slot;
+      return `
+        <article class="provider-card is-skeleton" aria-hidden="true">
+          <div class="prov-top">
+            <div>
+              <div class="prov-name">${escapeHtml(label)}</div>
+              <div class="prov-sub">Proveedor meteorológico</div>
+            </div>
+            <span class="mini-pill pill-gray">Consultando…</span>
+          </div>
+          <div class="prov-temp-row">
+            <span class="prov-temp">— °C</span>
+            <span class="prov-delta">Obteniendo lectura…</span>
+          </div>
+          <div class="prov-times">
+            <div class="time-row"><span>Emisión del modelo</span><span>—</span></div>
+            <div class="time-row"><span>Hora de consulta</span><span>—</span></div>
+          </div>
+        </article>`;
+    })
+    .join("");
+}
+
+function setLoadingState(isLoading) {
+  const loading = Boolean(isLoading);
+  const loadingBanner = $("loading-banner");
+  const consensusCard = $("consensus-card");
+  const btnConsultar = $("btn-consultar");
+  const btnConsultarLabel = $("btn-consultar-label");
+  const btnRetry = $("btn-retry");
+
+  if (loadingBanner) {
+    loadingBanner.classList.toggle("hidden", !loading);
+  }
+  if (consensusCard) {
+    consensusCard.classList.toggle("is-loading", loading);
+    consensusCard.setAttribute("aria-busy", loading ? "true" : "false");
+  }
+  if (btnConsultar) {
+    btnConsultar.disabled = loading;
+  }
+  if (btnRetry) {
+    btnRetry.disabled = loading;
+  }
+  if (btnConsultarLabel) {
+    btnConsultarLabel.textContent = loading ? "Consultando pronóstico…" : "Consultar pronóstico";
+  }
+  if (loading) {
+    renderSkeletonProviders();
+  }
 }
 
 function renderProviders(readings, errors, medianC, isDemo = false) {
@@ -299,22 +401,29 @@ function renderConvergenceChart(readings, medianC, withinThreshold, isDemo = fal
 
 function applyConsultationResult(entry) {
   state.activeId = entry.id;
-  const { status, data, latencyMs, locationText } = entry;
+  const { status, data = {}, envelope = {}, latencyMs, locationText } = entry;
   const summary = data.summary || null;
   const raw = data.raw || null;
 
   if (data.empresa) {
     state.empresa = data.empresa;
-    $("hdr-empresa").textContent = data.empresa;
+    if ($("hdr-empresa")) $("hdr-empresa").textContent = data.empresa;
   }
 
-  $("hero-latency").textContent = latencyMs !== null ? `${latencyMs.toFixed(0)} ms` : "—";
+  if ($("hero-latency")) {
+    $("hero-latency").textContent = latencyMs !== null && latencyMs !== undefined ? `${Number(latencyMs).toFixed(0)} ms` : "—";
+  }
+
+  const partialBanner = $("partial-coverage-banner");
+  const targetUtcEl = $("hero-target-utc");
+  const retrievedUtcEl = $("hero-retrieved-utc");
+  const requestIdEl = $("hero-request-id");
 
   const demoBanner = $("demo-data-banner");
   const isDemo = Boolean(raw && raw.adapter === "fixture");
 
   if (status === 200 && summary) {
-    $("alert-card").classList.add("hidden");
+    if ($("alert-card")) $("alert-card").classList.add("hidden");
     if (demoBanner) demoBanner.classList.toggle("hidden", !isDemo);
     const median = Number(summary.median_c);
     const range = Number(summary.range_c);
@@ -322,60 +431,99 @@ function applyConsultationResult(entry) {
     const partial = Boolean(summary.partial_coverage);
     const valid = Number(summary.sources_valid || 0);
 
-    $("hero-median").textContent = median.toFixed(1);
-    $("hero-meta").textContent = `${locationText} · ${formatUtcPretty(summary.target_time_utc || data.target_time_utc)}`;
-    $("hero-range").textContent = `${range.toFixed(1)} °C`;
-    $("hero-sources").textContent = `${valid} de 3`;
-
-    const badge = $("confidence-badge");
-    const desc = $("confidence-desc");
-    if (isDemo) {
-      badge.className = "confidence-pill conf-demo";
-      badge.textContent = "Datos de demostración";
-      desc.textContent = `Lecturas de demostración (variación simulada de ${range.toFixed(1)} °C entre ${valid} de 3 fuentes). No corresponde a un pronóstico operativo.`;
-    } else if (within && !partial) {
-      badge.className = "confidence-pill conf-high";
-      badge.textContent = "Alta confianza";
-      desc.textContent = `Los tres proveedores coinciden dentro del margen óptimo de 3.0 °C (variación de ${range.toFixed(1)} °C).`;
-    } else if (partial && within) {
-      badge.className = "confidence-pill conf-moderate";
-      badge.textContent = "Confianza moderada · Respaldo parcial";
-      desc.textContent = `Operando con ${valid} de 3 fuentes activas; ambas convergen dentro del margen de 3.0 °C.`;
-    } else if (!within && partial) {
-      badge.className = "confidence-pill conf-moderate";
-      badge.textContent = "Precaución · Alta dispersión y respaldo parcial";
-      desc.textContent = `Respondieron ${valid} de 3 fuentes y presentan una diferencia de ${range.toFixed(1)} °C entre modelos.`;
-    } else {
-      badge.className = "confidence-pill conf-moderate";
-      badge.textContent = "Confianza moderada · Modelos divergentes";
-      desc.textContent = `Los proveedores muestran una diferencia de ${range.toFixed(1)} °C (superior al margen de 3.0 °C).`;
+    if ($("hero-median")) $("hero-median").textContent = median.toFixed(1);
+    if ($("hero-meta")) {
+      $("hero-meta").textContent = `${locationText} · ${formatUtcPretty(summary.target_time_utc || data.target_time_utc)}`;
     }
+    if ($("hero-range")) $("hero-range").textContent = `${range.toFixed(1)} °C`;
+    if ($("hero-sources")) $("hero-sources").textContent = `${valid} de 3`;
+    if (partialBanner) partialBanner.classList.toggle("hidden", !partial);
 
     const readings = (raw && raw.readings) || [];
     const errors = (raw && raw.errors) || [];
+    const firstReading = Array.isArray(readings) ? readings.find((r) => r && r.retrieved_at_utc) : null;
+    const targetUtcVal = summary.target_time_utc || data.target_time_utc || entry.targetTimeUtc;
+    const retrievedUtcVal =
+      summary.retrieved_at_utc ||
+      data.retrieved_at_utc ||
+      (firstReading && firstReading.retrieved_at_utc) ||
+      entry.retrievedAtUtc ||
+      new Date().toISOString();
+    const requestIdVal = summary.request_id || data.request_id || entry.id || "—";
+
+    if (targetUtcEl) targetUtcEl.textContent = formatUtcPretty(targetUtcVal);
+    if (retrievedUtcEl) retrievedUtcEl.textContent = formatUtcPretty(retrievedUtcVal);
+    if (requestIdEl) requestIdEl.textContent = requestIdVal;
+
+    const badge = $("confidence-badge");
+    const desc = $("confidence-desc");
+    if (badge && desc) {
+      if (isDemo) {
+        badge.className = "confidence-pill conf-demo";
+        badge.textContent = "Datos de demostración";
+        desc.textContent = `Lecturas de demostración (variación simulada de ${range.toFixed(1)} °C entre ${valid} de 3 fuentes). No corresponde a un pronóstico operativo.`;
+      } else if (within && !partial) {
+        badge.className = "confidence-pill conf-high";
+        badge.textContent = "Alta confianza";
+        desc.textContent = `Los tres proveedores coinciden dentro del margen óptimo de 3.0 °C (variación de ${range.toFixed(1)} °C).`;
+      } else if (partial && within) {
+        badge.className = "confidence-pill conf-moderate";
+        badge.textContent = "Confianza moderada · Respaldo parcial";
+        desc.textContent = `Operando con ${valid} de 3 fuentes activas; ambas convergen dentro del margen de 3.0 °C.`;
+      } else if (!within && partial) {
+        badge.className = "confidence-pill conf-moderate";
+        badge.textContent = "Precaución · Alta dispersión y respaldo parcial";
+        desc.textContent = `Respondieron ${valid} de 3 fuentes y presentan una diferencia de ${range.toFixed(1)} °C entre modelos.`;
+      } else {
+        badge.className = "confidence-pill conf-moderate";
+        badge.textContent = "Confianza moderada · Modelos divergentes";
+        desc.textContent = `Los proveedores muestran una diferencia de ${range.toFixed(1)} °C (superior al margen de 3.0 °C).`;
+      }
+    }
+
     renderConvergenceChart(readings, median, within, isDemo);
     renderProviders(readings, errors, median, isDemo);
   } else {
     if (demoBanner) demoBanner.classList.add("hidden");
-    $("hero-median").textContent = "—";
-    $("hero-meta").textContent = locationText;
-    $("hero-range").textContent = "—";
-    $("hero-sources").textContent = `${data.sources_valid ?? 0} de 3`;
+    if ($("hero-median")) $("hero-median").textContent = "—";
+    if ($("hero-meta")) $("hero-meta").textContent = locationText;
+    if ($("hero-range")) $("hero-range").textContent = "—";
+    if ($("hero-sources")) $("hero-sources").textContent = `${data.sources_valid ?? 0} de 3`;
+    if (partialBanner) partialBanner.classList.add("hidden");
+    if (targetUtcEl) targetUtcEl.textContent = "—";
+    if (retrievedUtcEl) retrievedUtcEl.textContent = "—";
+    if (requestIdEl) requestIdEl.textContent = "—";
 
     const badge = $("confidence-badge");
-    badge.className = "confidence-pill conf-low";
-    badge.textContent = "Sin consenso disponible";
-    $("confidence-desc").textContent =
-      "No fue posible reunir al menos dos pronósticos válidos para emitir una temperatura confiable.";
+    if (badge) {
+      badge.className = "confidence-pill conf-low";
+      badge.textContent = "Sin consenso disponible";
+    }
+    if ($("confidence-desc")) {
+      $("confidence-desc").textContent =
+        "No fue posible reunir al menos dos pronósticos válidos para emitir una temperatura confiable.";
+    }
 
-    $("alert-card").classList.remove("hidden");
-    $("alert-title").textContent =
-      status === 503
-        ? "Sin consenso disponible en este momento"
-        : `No se pudo completar la consulta (${status})`;
-    $("alert-ref").textContent = `Código de referencia: ${data.request_id || "N/D"}`;
-    $("alert-message").textContent =
-      data.cause || "Intenta nuevamente en unos segundos o verifica los datos ingresados.";
+    if ($("alert-card")) $("alert-card").classList.remove("hidden");
+    if ($("alert-title")) {
+      $("alert-title").textContent =
+        status === 0
+          ? "Error de conexión"
+          : status === 503
+            ? "Sin consenso disponible en este momento"
+            : `No se pudo completar la consulta (${status})`;
+    }
+    if ($("alert-ref")) {
+      $("alert-ref").textContent = `Código de referencia: ${data.request_id || "N/D"}`;
+    }
+    if ($("alert-message")) {
+      $("alert-message").textContent =
+        data.cause ||
+        envelope.cause ||
+        (status === 0
+          ? "No se pudo conectar con el servicio de pronóstico. Verifica tu conexión e intenta nuevamente."
+          : "Intenta nuevamente en unos segundos o verifica los datos ingresados.");
+    }
 
     renderConvergenceChart([], null, false, false);
     renderProviders(data.readings || [], data.errors || [], null, false);
@@ -428,60 +576,103 @@ function renderRecentList() {
   });
 }
 
-async function handleSearchSubmit(e) {
-  e.preventDefault();
-  const btn = $("btn-consultar");
-  const label = $("btn-consultar-label");
-  btn.disabled = true;
-  label.textContent = "Consultando fuentes…";
+function executeForecastQuery(options = {}) {
+  if (state.inFlightPromise) {
+    return state.inFlightPromise;
+  }
 
-  try {
-    const lat = Number($("input-lat").value);
-    const lon = Number($("input-lon").value);
-    const datePart = $("input-date").value;
-    const hourPart = $("input-hour").value || "12:00:00Z";
+  const run = (async () => {
+    const latRaw = $("input-lat") ? $("input-lat").value : DEFAULT_LOCATION.lat;
+    const lonRaw = $("input-lon") ? $("input-lon").value : DEFAULT_LOCATION.lon;
+    const lat = Number(latRaw);
+    const lon = Number(lonRaw);
+    const alignedFallback = getAlignedCurrentUtc();
+    const datePart = ($("input-date") && $("input-date").value) || alignedFallback.date;
+    const hourPart = ($("input-hour") && $("input-hour").value) || alignedFallback.hour;
     const targetTimeUtc = `${datePart}T${hourPart}`;
+    const locationText = formatLocation(lat, lon);
 
-    const res = await fetch("/api/consultas", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        payload: {
-          lat,
-          lon,
-          target_time_utc: targetTimeUtc,
+    if ($("alert-card")) {
+      $("alert-card").classList.add("hidden");
+    }
+    setLoadingState(true);
+
+    let reportDay = datePart;
+    let resultEntry = null;
+
+    try {
+      const res = await fetch("/api/consultas", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          payload: {
+            lat,
+            lon,
+            target_time_utc: targetTimeUtc,
+          },
+        }),
+      });
+      const envelope = (await res.json()) || {};
+      const data = envelope.data || {};
+      const upstreamStatus = envelope.upstream_status ?? (res.ok ? 200 : res.status || 502);
+
+      resultEntry = {
+        id: (data.summary && data.summary.request_id) || data.request_id || `req-${Date.now()}`,
+        status: upstreamStatus,
+        latencyMs: envelope.latency_ms ?? null,
+        locationText,
+        targetTimeUtc,
+        retrievedAtUtc: new Date().toISOString(),
+        envelope,
+        data,
+        source: options.source || "manual",
+      };
+
+      state.history.unshift(resultEntry);
+      if (state.history.length > 20) state.history.pop();
+      applyConsultationResult(resultEntry);
+
+      if (data.day) {
+        reportDay = data.day;
+      }
+    } catch (_err) {
+      resultEntry = {
+        id: `err-${Date.now()}`,
+        status: 0,
+        latencyMs: null,
+        locationText,
+        targetTimeUtc,
+        envelope: {
+          ok: false,
+          cause: "No se pudo conectar con el servicio de pronóstico. Verifica tu conexión e intenta nuevamente.",
         },
-      }),
-    });
-    const envelope = await res.json();
-    const data = envelope.data || {};
+        data: {},
+        source: options.source || "manual",
+      };
+      applyConsultationResult(resultEntry);
+    } finally {
+      if (state.inFlightPromise === run) {
+        state.inFlightPromise = null;
+      }
+      setLoadingState(false);
+    }
 
-    const entry = {
-      id: data.request_id || `req-${Date.now()}`,
-      status: envelope.upstream_status ?? 502,
-      latencyMs: envelope.latency_ms ?? null,
-      locationText: formatLocation(lat, lon),
-      targetTimeUtc,
-      data,
-    };
-
-    state.history.unshift(entry);
-    if (state.history.length > 20) state.history.pop();
-    applyConsultationResult(entry);
-
-    const reportDay = data.day || datePart;
     if (reportDay) {
       await loadDailyReport(reportDay);
     }
-  } catch (err) {
-    $("alert-card").classList.remove("hidden");
-    $("alert-title").textContent = "Error de conexión";
-    $("alert-ref").textContent = "Red local";
-    $("alert-message").textContent = String(err);
-  } finally {
-    btn.disabled = false;
-    label.textContent = "Consultar pronóstico";
+
+    return resultEntry;
+  })();
+
+  state.inFlightPromise = run;
+  return run;
+}
+
+async function handleSearchSubmit(e) {
+  if (e && typeof e.preventDefault === "function") {
+    e.preventDefault();
   }
+  return executeForecastQuery({ source: "manual" });
 }
 
 function clearDailyReportDisplay(dayStr) {
@@ -678,35 +869,100 @@ function exportCsv() {
 }
 
 function bindEvents() {
-  $("input-location").addEventListener("change", (e) => {
-    const val = e.target.value;
-    if (val === "custom") {
-      $("custom-coords").classList.remove("hidden");
-    } else {
-      $("custom-coords").classList.add("hidden");
-      const [, lat, lon] = val.split("|");
-      $("input-lat").value = lat;
-      $("input-lon").value = lon;
-    }
-  });
+  if (state.eventsBound) return;
+  state.eventsBound = true;
 
-  $("btn-now").addEventListener("click", setNowUtc);
-  $("search-form").addEventListener("submit", handleSearchSubmit);
+  const locationInput = $("input-location");
+  if (locationInput) {
+    locationInput.addEventListener("change", (e) => {
+      const val = e.target.value;
+      if (val === "custom") {
+        if ($("custom-coords")) $("custom-coords").classList.remove("hidden");
+      } else {
+        if ($("custom-coords")) $("custom-coords").classList.add("hidden");
+        const [, lat, lon] = val.split("|");
+        if ($("input-lat")) $("input-lat").value = lat;
+        if ($("input-lon")) $("input-lon").value = lon;
+      }
+    });
+  }
 
-  $("btn-prev-day").addEventListener("click", () => loadDailyReport(shiftDay(state.activeDay, -1)));
-  $("btn-next-day").addEventListener("click", () => loadDailyReport(shiftDay(state.activeDay, 1)));
-  $("report-day").addEventListener("change", (e) => {
-    if (e.target.value) loadDailyReport(e.target.value);
-  });
+  if ($("btn-now")) {
+    $("btn-now").addEventListener("click", () => setNowUtc());
+  }
+  if ($("search-form")) {
+    $("search-form").addEventListener("submit", handleSearchSubmit);
+  }
+  if ($("btn-retry")) {
+    $("btn-retry").addEventListener("click", () => executeForecastQuery({ source: "retry" }));
+  }
 
-  $("btn-export-csv").addEventListener("click", exportCsv);
-  $("btn-export-json").addEventListener("click", exportJson);
+  if ($("btn-prev-day")) {
+    $("btn-prev-day").addEventListener("click", () => loadDailyReport(shiftDay(state.activeDay || todayUtc(), -1)));
+  }
+  if ($("btn-next-day")) {
+    $("btn-next-day").addEventListener("click", () => loadDailyReport(shiftDay(state.activeDay || todayUtc(), 1)));
+  }
+  if ($("report-day")) {
+    $("report-day").addEventListener("change", (e) => {
+      if (e.target.value) loadDailyReport(e.target.value);
+    });
+  }
+
+  if ($("btn-export-csv")) {
+    $("btn-export-csv").addEventListener("click", exportCsv);
+  }
+  if ($("btn-export-json")) {
+    $("btn-export-json").addEventListener("click", exportJson);
+  }
 }
 
-document.addEventListener("DOMContentLoaded", async () => {
-  initTimeInputs();
-  renderIdleProviders();
-  bindEvents();
-  await loadServiceStatus();
-  await loadDailyReport(todayUtc());
-});
+async function bootstrapApp(options = {}) {
+  if (!state.eventsBound) {
+    initTimeInputs();
+    renderIdleProviders();
+    bindEvents();
+  }
+
+  if (state.initialAutoLoadStarted) {
+    return state.inFlightPromise || Promise.resolve(null);
+  }
+
+  state.initialAutoLoadStarted = true;
+  syncDefaultInputs(options.now);
+
+  loadServiceStatus();
+  return executeForecastQuery({ source: "autoload" });
+}
+
+function resetForTests() {
+  state.empresa = "";
+  state.activeDay = "";
+  state.dailyReport = null;
+  state.history = [];
+  state.activeId = null;
+  state.eventsBound = false;
+  state.initialAutoLoadStarted = false;
+  state.inFlightPromise = null;
+  setLoadingState(false);
+}
+
+globalThis.__WC_APP__ = {
+  DEFAULT_LOCATION,
+  getAlignedCurrentUtc,
+  syncDefaultInputs,
+  bootstrapApp,
+  executeForecastQuery,
+  state,
+  resetForTests,
+};
+
+if (typeof document !== "undefined" && globalThis.__WC_DISABLE_AUTO_BOOT__ !== true) {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      bootstrapApp();
+    });
+  } else {
+    bootstrapApp();
+  }
+}
